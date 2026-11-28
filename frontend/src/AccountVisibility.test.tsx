@@ -1130,6 +1130,9 @@ describe("App account visibility", () => {
     const openRow = rowFor("Archived B");
     expect(openRow.textContent).not.toContain("整组管理");
     await click(buttonIn(openRow, "整组结算"));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
     await flush();
 
     expect(previewedIds).toEqual([41, 42]);
@@ -1142,5 +1145,83 @@ describe("App account visibility", () => {
       renewals: [],
       vendor_renewals: [],
     });
+  });
+
+  it("does not let stale cached /history cycles overwrite newer /overview cycle version or account_deleted when opening SettleForm", async () => {
+    let onAccountsTabAgain = false;
+    const setup = setupFetch();
+    const baseImpl = setup.fetcher.getMockImplementation()!;
+    setup.fetcher.mockImplementation(async (input, init) => {
+      const path = String(input);
+      if (path.endsWith("/accounts/state")) {
+        return response({
+          revision: "2026-10-01T00:00:00.000Z",
+          checked_at: "2026-10-01T00:00:00.000Z",
+          error: "临时超时",
+          active_ids: [1, 2],
+          accounts: [
+            { id: 1, name: "Removed account" },
+            { id: 2, name: "Active account" },
+          ],
+        });
+      }
+      if (path.endsWith("/history")) {
+        return response({
+          account_revision: "2026-10-01T00:00:00.000Z",
+          cycles: [{ ...activeCycle, version: 1, account_deleted: false }],
+        });
+      }
+      if (path.endsWith("/overview") && onAccountsTabAgain) {
+        return response({
+          ...overview,
+          account_revision: "2026-10-02T00:00:00.000Z",
+          accounts: [
+            account(removedCycle),
+            {
+              ...account({ ...activeCycle, version: 2, account_deleted: true }),
+              deleted: true,
+            },
+          ],
+        });
+      }
+      if (path.endsWith("/previews")) {
+        return response({
+          id: "fresh-overview-preview",
+          expires_at: new Date(Date.now() + 120_000).toISOString(),
+          expenses: [],
+          cycles: [
+            {
+              cycle: { ...activeCycle, version: 2, account_deleted: 0 },
+              end: "2026-10-15T00:00:00Z",
+              total_consumption: "10.00",
+              allocations: [],
+              record_count: 1,
+              can_settle: true,
+            },
+          ],
+        });
+      }
+      return baseImpl(input, init);
+    });
+
+    await renderApp();
+    await flush();
+    await click(topButton("管理"));
+    await flush();
+
+    onAccountsTabAgain = true;
+    await click(topButton("账号成本"));
+    await flush();
+
+    const row = rowFor("Active account");
+    await click(buttonIn(row, "结算"));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    await flush();
+
+    const dialog = dom.host!.querySelector<HTMLElement>("dialog[open]")!;
+    expect(dialog.textContent).toContain("主站已删除");
+    expect(dialog.textContent).not.toContain("结算后续期");
   });
 });

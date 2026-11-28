@@ -67,13 +67,11 @@ fn tcp_healthcheck(bind: SocketAddr) -> Result<()> {
             Err(_) => return Err(settlement::error::Error::unavailable()),
         }
     }
-    let status_line = head[..filled]
-        .split(|&b| b == b'\n')
-        .next()
-        .unwrap_or(&[])
-        .strip_suffix(b"\r")
-        .unwrap_or_else(|| head[..filled].split(|&b| b == b'\n').next().unwrap_or(&[]));
-    let ok = (status_line.starts_with(b"HTTP/1.1 200") || status_line.starts_with(b"HTTP/1.0 200"))
+    let has_line = head[..filled].contains(&b'\n') || filled == head.len();
+    let raw_line = head[..filled].split(|&b| b == b'\n').next().unwrap_or(&[]);
+    let status_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+    let ok = has_line
+        && (status_line.starts_with(b"HTTP/1.1 200") || status_line.starts_with(b"HTTP/1.0 200"))
         && matches!(status_line.get(12), None | Some(b' '));
     if !ok {
         return Err(settlement::error::Error::unavailable());
@@ -268,6 +266,7 @@ mod tests {
         for bad in [
             b"HTTP/1.1 503 Service Unavailable\r\n".to_vec(),
             b"HTTP/1.1 2000 Weird\r\n".to_vec(),
+            b"HTTP/1.1 200".to_vec(),
             b"HTTP/1.1 20".to_vec(),
             vec![b'X'; 80],
             Vec::new(),

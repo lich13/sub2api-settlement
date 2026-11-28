@@ -415,6 +415,9 @@ impl Service {
         )
         .await?;
         let vendor_periods = self.validate_vendor_settlement(db, &snaps, data).await?;
+        let cycle_id_list: Vec<i64> = cycle_ids.iter().copied().collect();
+        let mut delete_account_ids = BTreeSet::new();
+        let mut enqueued_delete_accounts = BTreeSet::new();
         let mut results = Vec::new();
         let mut jobs = Vec::new();
         for snap in array(&snaps) {
@@ -563,28 +566,27 @@ impl Service {
             .await?;
             let mut result = json!({"cycle_id":cid,"settlement_id":sid});
             if deletes.contains(&cid) {
+                let aid = int(&c, "account_id");
+                delete_account_ids.insert(aid);
                 if optional(
                     db,
-                    "SELECT 1 AS found FROM cycles WHERE account_id=? AND status='open' AND id!=?",
-                    &[c["account_id"].clone(), json!(cid)],
+                    "SELECT 1 AS found FROM cycles WHERE account_id=? AND status='open' AND id NOT IN (SELECT value FROM json_each(?))",
+                    &[json!(aid), Value::String(dumps(&cycle_id_list))],
                 )
                 .await?
                 .is_some()
                 {
                     return Err(Error::conflict("该账号仍有其他开放周期，请先结清后再删除"));
                 }
-                if int(&account, "root_id") != int(&account, "id") {
-                    return Err(Error::conflict("账号身份已变化，请刷新账号状态"));
-                }
                 if !flag(&account, "deleted") {
-                    Self::assert_not_deleting(db, int(&c, "account_id")).await?;
-                    let stamp = time::now();
+                    if int(&account, "root_id") != int(&account, "id") {
+                        return Err(Error::conflict("账号身份已变化，请刷新账号状态"));
+                    }
                     let scope = if let Some(expected) = data
                         .get("delete_scopes")
                         .and_then(|v| v.get(cid.to_string()))
                     {
-                        let scope =
-                            crate::deletions::scope_from_db(db, int(&c, "account_id")).await?;
+                        let scope = crate::deletions::scope_from_db(db, aid).await?;
                         if scope["digest"] != *expected {
                             return Err(Error::conflict(
                                 "删除范围已变化，请重新确认账号与影子账号",
@@ -594,45 +596,49 @@ impl Service {
                     } else {
                         None
                     };
-                    let jid = exec(
-                        db,
-                        "INSERT INTO account_deletions(account_id,settlement_id,account_name,account_created_at,actor_id,session_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
-                        &[
-                            account["id"].clone(),
-                            json!(sid),
-                            c["name"].clone(),
-                            account["created_at"].clone(),
-                            actor["id"].clone(),
-                            json!(session_id),
-                            json!(stamp),
-                            json!(stamp),
-                        ],
-                    )
-                    .await?
-                    .last_insert_rowid();
-                    if let Some(scope) = scope {
-                        exec(
+                    if enqueued_delete_accounts.insert(aid) {
+                        Self::assert_not_deleting(db, aid).await?;
+                        let stamp = time::now();
+                        let jid = exec(
                             db,
-                            "INSERT INTO rust_deletion_scopes(deletion_id,digest,snapshot) VALUES(?,?,?)",
-                            &[json!(jid), scope["digest"].clone(), json!(dumps(&scope))],
+                            "INSERT INTO account_deletions(account_id,settlement_id,account_name,account_created_at,actor_id,session_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                            &[
+                                account["id"].clone(),
+                                json!(sid),
+                                c["name"].clone(),
+                                account["created_at"].clone(),
+                                actor["id"].clone(),
+                                json!(session_id),
+                                json!(stamp),
+                                json!(stamp),
+                            ],
+                        )
+                        .await?
+                        .last_insert_rowid();
+                        if let Some(scope) = scope {
+                            exec(
+                                db,
+                                "INSERT INTO rust_deletion_scopes(deletion_id,digest,snapshot) VALUES(?,?,?)",
+                                &[json!(jid), scope["digest"].clone(), json!(dumps(&scope))],
+                            )
+                            .await?;
+                        }
+                        let saved_job = one(
+                            db,
+                            "SELECT * FROM account_deletions WHERE id=?",
+                            &[json!(jid)],
+                        )
+                        .await?;
+                        jobs.push(without(saved_job, &["session_id", "account_created_at"]));
+                        audit(
+                            db,
+                            actor,
+                            "request_account_deletion",
+                            account["id"].clone(),
+                            &json!({"deletion_id":jid,"settlement_id":sid}),
                         )
                         .await?;
                     }
-                    let saved_job = one(
-                        db,
-                        "SELECT * FROM account_deletions WHERE id=?",
-                        &[json!(jid)],
-                    )
-                    .await?;
-                    jobs.push(without(saved_job, &["session_id", "account_created_at"]));
-                    audit(
-                        db,
-                        actor,
-                        "request_account_deletion",
-                        account["id"].clone(),
-                        &json!({"deletion_id":jid,"settlement_id":sid}),
-                    )
-                    .await?;
                 }
             }
             if let Some(r) = renewals.get(&cid) {
@@ -646,11 +652,11 @@ impl Service {
         let next_vendors = self
             .finish_vendor_settlement(db, actor, &vendor_periods, data)
             .await?;
-        for job in &jobs {
+        for aid in &delete_account_ids {
             if optional(
                 db,
                 "SELECT 1 AS found FROM cycles WHERE account_id=? AND status='open'",
-                &[job["account_id"].clone()],
+                &[json!(aid)],
             )
             .await?
             .is_some()

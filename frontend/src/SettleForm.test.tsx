@@ -1176,4 +1176,94 @@ describe("SettleForm preview integration", () => {
     await click(button("确认替换成本"));
     expect(confirmCount).toBe(2);
   });
+
+  it("hides 结算后整组续费 when re-settling a reopened historical period of an unarchived vendor that already has a newer period", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-10-15T00:00:00.000Z"));
+    const reopenedMember = cycle({
+      id: 31,
+      account_id: 1,
+      vendor_id: 5,
+      vendor_period_id: 501,
+      end: "2026-09-15T00:00:00Z",
+    });
+    const olderPeriod: VendorPeriod = {
+      id: 501,
+      vendor_id: 5,
+      name: "Active Group",
+      cost_fen: 5_000,
+      creditor_id: 1,
+      start: "2026-09-01T00:00:00Z",
+      end: "2026-09-15T00:00:00Z",
+      status: "open",
+      version: 2,
+      start_confirmed: true,
+      members: [reopenedMember],
+    };
+    const newerPeriod: VendorPeriod = {
+      id: 502,
+      vendor_id: 5,
+      name: "Active Group",
+      cost_fen: 5_000,
+      creditor_id: 1,
+      start: "2026-09-15T00:00:00Z",
+      end: "2026-09-30T00:00:00Z",
+      status: "settled",
+      version: 1,
+      start_confirmed: true,
+      members: [],
+    };
+    let settledPayload: Record<string, unknown> | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        const path = String(input);
+        if (path.endsWith("/previews")) {
+          return response({
+            id: "active-historical-vp",
+            expires_at: new Date(Date.now() + 120_000).toISOString(),
+            expenses: [],
+            cycles: [
+              {
+                cycle: { ...reopenedMember, cost_fen: 5_000 },
+                vendor_period: olderPeriod,
+                end: "2026-09-15T00:00:00Z",
+                total_consumption: "10.00",
+                allocations: [],
+                record_count: 1,
+                can_settle: true,
+              },
+            ],
+          });
+        }
+        if (path.endsWith("/settlements")) {
+          settledPayload = JSON.parse(String(init?.body));
+          return response({ settlements: [{ cycle_id: 31, settlement_id: 99 }] });
+        }
+        return response({});
+      }),
+    );
+
+    await render(
+      <SettleForm
+        {...formProps({
+          ids: [31],
+          cycles: [reopenedMember],
+          vendorPeriods: [newerPeriod, olderPeriod],
+          archivedVendorIds: new Set(),
+          renewByDefault: true,
+        })}
+      />,
+    );
+    await advance(0);
+
+    expect(dom.host!.textContent).not.toContain("结算后整组续费");
+    await click(button("确认结算"));
+    await advance(0);
+    expect(settledPayload).toMatchObject({
+      preview_id: "active-historical-vp",
+      renewals: [],
+      vendor_renewals: [],
+    });
+  });
 });

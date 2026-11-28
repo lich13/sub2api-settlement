@@ -462,11 +462,9 @@ export function App() {
     () => vendors.flatMap((v) => v.periods),
     [vendors],
   );
-  const openVendorPeriods = useMemo(() => {
+  const mergedVendorPeriods = useMemo(() => {
     const byId = new Map<number, VendorPeriod>(
-      allVendorPeriods
-        .filter((p) => p.status === "open")
-        .map((p) => [p.id, p]),
+      allVendorPeriods.map((p) => [p.id, p]),
     );
     const historyBuckets = new Map<number, Cycle[]>();
     for (const c of history.cycles) {
@@ -480,25 +478,32 @@ export function App() {
       }
     }
     for (const [pid, members] of historyBuckets) {
-      if (!byId.has(pid)) {
-        const first = members[0];
+      const existing = byId.get(pid);
+      const first = members[0];
+      const nextVersion = first.vendor_period_version ?? 1;
+      if (!existing || existing.version < nextVersion) {
         byId.set(pid, {
           id: pid,
-          vendor_id: first.vendor_id ?? 0,
-          name: first.vendor_period_name || first.name,
-          cost_fen: first.cost_fen,
-          creditor_id: first.creditor_id,
+          vendor_id: first.vendor_id ?? existing?.vendor_id ?? 0,
+          name: first.vendor_period_name || existing?.name || first.name,
+          cost_fen: existing?.cost_fen ?? first.cost_fen,
+          creditor_id: existing?.creditor_id ?? first.creditor_id,
           start: first.start,
           end: first.end,
-          start_confirmed: first.start_confirmed ?? true,
+          start_confirmed:
+            first.start_confirmed ?? existing?.start_confirmed ?? true,
           status: "open",
-          version: first.vendor_period_version ?? 1,
+          version: nextVersion,
           members,
         });
       }
     }
     return [...byId.values()];
   }, [allVendorPeriods, history.cycles]);
+  const openVendorPeriods = useMemo(
+    () => mergedVendorPeriods.filter((p) => p.status === "open"),
+    [mergedVendorPeriods],
+  );
   const archivedVendorIds = useMemo(
     () => new Set(vendors.filter((v) => !!v.archived_at).map((v) => v.id)),
     [vendors],
@@ -824,15 +829,26 @@ export function App() {
   const receivablePage = tab === "receivable";
   const availableCycles = useMemo(() => {
     const map = new Map<number, Cycle>();
+    const put = (cycle: Cycle) => {
+      const existing = map.get(cycle.id);
+      if (!existing || existing.version <= cycle.version) {
+        map.set(
+          cycle.id,
+          existing?.account_deleted && !cycle.account_deleted
+            ? { ...cycle, account_deleted: true }
+            : cycle,
+        );
+      } else if (cycle.account_deleted && !existing.account_deleted) {
+        map.set(cycle.id, { ...existing, account_deleted: true });
+      }
+    };
     for (const account of overview?.accounts || []) {
-      if (account.cycle) map.set(account.cycle.id, account.cycle);
+      if (account.cycle) put(account.cycle);
     }
-    for (const cycle of history.cycles) map.set(cycle.id, cycle);
+    for (const cycle of history.cycles) put(cycle);
     for (const v of vendors)
       for (const p of v.periods)
-        for (const c of p.members || [])
-          if (!map.has(c.id) || map.get(c.id)!.version < c.version)
-            map.set(c.id, currentCycle(c));
+        for (const c of p.members || []) put(currentCycle(c));
     return map;
   }, [overview, history.cycles, vendors, currentCycle]);
   const settleSelection = useMemo(
@@ -1279,7 +1295,7 @@ export function App() {
               : ""
           }
           cycles={settleCycles}
-          vendorPeriods={allVendorPeriods}
+          vendorPeriods={mergedVendorPeriods}
           archivedVendorIds={archivedVendorIds}
           catalog={catalog}
           done={saved}

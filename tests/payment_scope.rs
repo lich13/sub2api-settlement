@@ -1067,6 +1067,39 @@ async fn reparented_target_and_detached_shadow_child_guard_deletion_safety_and_c
     assert_eq!(row_200["status"], "failed");
     assert_eq!(row_200["error"], "账号身份已变化，未执行删除");
 
+    // If reparented account 200 is subsequently deleted upstream (`deleted = true`) with no surviving children,
+    // retrying the failed job must settle cleanly to `"done"` instead of getting stuck on `"changed"`.
+    {
+        let mut source: Value =
+            serde_json::from_slice(&std::fs::read(&web.fixture_path).unwrap()).unwrap();
+        for a in source["accounts"].as_array_mut().unwrap() {
+            if a["id"] == 200 {
+                a["deleted"] = json!(true);
+            }
+        }
+        web.write_source(&source);
+    }
+    let (retry_200_status, _) = web
+        .post(
+            &admin_session,
+            &format!("/account-deletions/{job_200}/retry"),
+            &json!({"version": row_200["version"]}),
+            "retry-reparented-deleted-200",
+        )
+        .await;
+    assert_eq!(retry_200_status, StatusCode::OK);
+    web.app.pending_deletions().await.unwrap();
+    assert_eq!(delete_200_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        web.rows("account_deletions")
+            .await
+            .into_iter()
+            .find(|r| r["id"] == job_200)
+            .unwrap()["status"],
+        "done",
+        "already-deleted account must settle to done even if reparented before deletion"
+    );
+
     // 2. Post-DELETE detached shadow child absence check:
     // Account 100 has shadow children 101 & 102. Upstream DELETE deletes 100 and 102, while 101 detaches (`root_id = 101`) and survives!
     let c100 = create_cycle(&web.app, 100, "detached-shadow-100").await["id"]
@@ -1123,15 +1156,45 @@ async fn reparented_target_and_detached_shadow_child_guard_deletion_safety_and_c
         "verify polling also catches surviving detached shadow child 101"
     );
 
-    // Now delete original 101 (or recycle 101 with a brand-new created_at) and verify job transitions 'verify' -> 'done'.
+    // Explicit admin one-step retry (`POST /account-deletions/{id}/retry` without `scope_digest`) while
+    // parent 100 is already `deleted = 1` and detached shadow child 101 is STILL alive MUST preserve
+    // the recorded target snapshot and keep the job `failed` instead of falsely marking it `"done"`.
+    let failed_ver_100 = web
+        .rows("account_deletions")
+        .await
+        .into_iter()
+        .find(|r| r["id"] == job_100)
+        .unwrap()["version"]
+        .as_i64()
+        .unwrap();
+    let (retry_100_status, _) = web
+        .post(
+            &admin_session,
+            &format!("/account-deletions/{job_100}/retry"),
+            &json!({"version": failed_ver_100}),
+            "retry-detached-shadow-still-alive-100",
+        )
+        .await;
+    assert_eq!(retry_100_status, StatusCode::OK);
+    web.app.pending_deletions().await.unwrap();
+    assert_eq!(
+        delete_100_calls.load(Ordering::SeqCst),
+        1,
+        "already-deleted parent must not receive redundant upstream DELETE"
+    );
+    let after_retry_100 = web
+        .rows("account_deletions")
+        .await
+        .into_iter()
+        .find(|r| r["id"] == job_100)
+        .unwrap();
+    assert_eq!(
+        after_retry_100["status"], "failed",
+        "one-step retry must NOT drop rust_deletion_scopes.snapshot or falsely mark 'done' while detached 101 survives"
+    );
+
+    // Once detached shadow child 101 is deleted or recycled with a new `created_at`, one-step retry settles cleanly to `"done"`.
     {
-        let mut db = web.app.service.store.write().await.unwrap();
-        sqlx::query("UPDATE account_deletions SET status='verify' WHERE id=?")
-            .bind(job_100)
-            .execute(&mut *db)
-            .await
-            .unwrap();
-        db.commit().await.unwrap();
         let mut source: Value =
             serde_json::from_slice(&std::fs::read(&web.fixture_path).unwrap()).unwrap();
         for a in source["accounts"].as_array_mut().unwrap() {
@@ -1141,6 +1204,15 @@ async fn reparented_target_and_detached_shadow_child_guard_deletion_safety_and_c
         }
         web.write_source(&source);
     }
+    let (retry2_100_status, _) = web
+        .post(
+            &admin_session,
+            &format!("/account-deletions/{job_100}/retry"),
+            &json!({"version": after_retry_100["version"]}),
+            "retry-detached-shadow-gone-100",
+        )
+        .await;
+    assert_eq!(retry2_100_status, StatusCode::OK);
     web.app.pending_deletions().await.unwrap();
     assert_eq!(
         web.rows("account_deletions")

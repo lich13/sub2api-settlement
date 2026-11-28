@@ -594,7 +594,12 @@ export function SettleForm({
               .filter(
                 (c) =>
                   c.vendor_period &&
-                  !archivedVendorIds?.has(c.vendor_period.vendor_id),
+                  !archivedVendorIds?.has(c.vendor_period.vendor_id) &&
+                  !vendorPeriods.some(
+                    (p) =>
+                      p.vendor_id === c.vendor_period!.vendor_id &&
+                      p.id > c.vendor_period!.id,
+                  ),
               )
               .map((c) => [
                 c.vendor_period!.id,
@@ -671,6 +676,9 @@ export function SettleForm({
     }
   }
   const groups = [...groupMap.values()];
+  const canRenewGroup = (g: VendorPeriod) =>
+    !archivedVendorIds?.has(g.vendor_id) &&
+    !vendorPeriods.some((p) => p.vendor_id === g.vendor_id && p.id > g.id);
   const calculations = new Map(
     (preview?.cycles || []).map((calculation) => [
       calculation.cycle.id,
@@ -717,7 +725,10 @@ export function SettleForm({
       return !c?.vendor_period_id && !c?.account_deleted;
     });
     const activeVendorRenewals = groups.filter(
-      (g) => vendorRenew[g.id] && !archivedVendorIds?.has(g.vendor_id),
+      (g) => vendorRenew[g.id] && canRenewGroup(g),
+    );
+    const activeDeleteIds = deleteIds.filter(
+      (id) => !cycleMap.get(id)?.account_deleted,
     );
     if (
       !pendingPayload &&
@@ -760,7 +771,7 @@ export function SettleForm({
               })),
             }
           : {}),
-        ...(deleteIds.length ? { delete_cycle_ids: deleteIds } : {}),
+        ...(activeDeleteIds.length ? { delete_cycle_ids: activeDeleteIds } : {}),
       };
       setPendingPayload(payload);
       const result = await api<{ deletions?: DeletionJob[] }>(
@@ -863,11 +874,11 @@ export function SettleForm({
                   }
                   period={g}
                   cycles={groupCycles}
-                  end={groupCycles.find((c) => c.end)?.end || cutoff}
+                  end={g.end || groupCycles.find((c) => c.end)?.end || cutoff}
                   onConfirmed={handleSubConfirmed}
                 />
                 <div className="group-post-actions">
-                  {!archivedVendorIds?.has(g.vendor_id) && (
+                  {canRenewGroup(g) && (
                     <label className="checkline renewal">
                       <input
                         type="checkbox"
@@ -937,7 +948,7 @@ export function SettleForm({
                     </span>
                   )}
                 </div>
-                {vendorRenew[g.id] && !archivedVendorIds?.has(g.vendor_id) && (
+                {vendorRenew[g.id] && canRenewGroup(g) && (
                   <div className="form-columns vendor-renewal">
                     <label>
                       下期组成本（元）

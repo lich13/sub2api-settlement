@@ -184,7 +184,7 @@ impl Inventory {
                     .push_bind(text(row, "created_at"));
             });
             q.push(
-                " ON CONFLICT(id) DO UPDATE SET name=excluded.name,root_id=excluded.root_id,platform=excluded.platform,status=excluded.status,deleted=excluded.deleted WHERE accounts.name IS NOT excluded.name OR accounts.root_id IS NOT excluded.root_id OR accounts.platform IS NOT excluded.platform OR accounts.status IS NOT excluded.status OR accounts.deleted IS NOT excluded.deleted",
+                " ON CONFLICT(id) DO UPDATE SET name=excluded.name,root_id=excluded.root_id,platform=excluded.platform,status=excluded.status,deleted=excluded.deleted,created_at=excluded.created_at WHERE accounts.name IS NOT excluded.name OR accounts.root_id IS NOT excluded.root_id OR accounts.platform IS NOT excluded.platform OR accounts.status IS NOT excluded.status OR accounts.deleted IS NOT excluded.deleted OR accounts.created_at IS NOT excluded.created_at",
             );
             q.build().execute(&mut *db).await?;
         }

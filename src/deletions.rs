@@ -85,12 +85,28 @@ pub async fn change(
             )
             .await?;
         } else {
-            exec(
+            let parent_alive = store::optional(
                 db,
-                "DELETE FROM rust_deletion_scopes WHERE deletion_id=?",
-                &[json!(jid)],
+                "SELECT 1 FROM accounts WHERE id=? AND deleted=0",
+                &[row["account_id"].clone()],
             )
-            .await?;
+            .await?
+            .is_some();
+            if parent_alive {
+                exec(
+                    db,
+                    "DELETE FROM rust_deletion_scopes WHERE deletion_id=?",
+                    &[json!(jid)],
+                )
+                .await?;
+            } else {
+                exec(
+                    db,
+                    "UPDATE rust_deletion_scopes SET digest='' WHERE deletion_id=?",
+                    &[json!(jid)],
+                )
+                .await?;
+            }
         }
     }
     let target = if action == "retry" {
@@ -323,11 +339,6 @@ impl App {
         let snapshot = self.service.inventory.state.read().await;
         let aid = int(job, "account_id");
         let root = snapshot.rows.get(&aid);
-        if root.is_some_and(|a| {
-            a["created_at"] != job["account_created_at"] || int(a, "root_id") != aid
-        }) {
-            return "changed";
-        }
         let has_children = snapshot
             .rows
             .values()
@@ -340,6 +351,12 @@ impl App {
         });
         if root.is_none_or(|a| flag(a, "deleted")) && !has_children && !has_recorded_targets {
             return "deleted";
+        }
+        if root.is_some_and(|a| {
+            !flag(a, "deleted")
+                && (a["created_at"] != job["account_created_at"] || int(a, "root_id") != aid)
+        }) {
+            return "changed";
         }
         "present"
     }
@@ -399,7 +416,7 @@ impl App {
                 &[json!(jid)],
             )
             .await?;
-            if let Some(expected) = expected {
+            if let Some(expected) = expected.filter(|e| !text(e, "digest").is_empty()) {
                 let state = self.service.inventory.state.read().await;
                 let current = scope(
                     int(&job, "account_id"),
@@ -447,22 +464,29 @@ impl App {
             }
         }
         {
-            let current_scope = {
+            let target_scope = {
                 let state = self.service.inventory.state.read().await;
-                scope(
-                    int(&job, "account_id"),
-                    state.rows.values().cloned().collect(),
-                )
+                let aid = int(&job, "account_id");
+                match state.rows.get(&aid) {
+                    None => Err("账号删除未完成，可单独重试"),
+                    Some(a) if flag(a, "deleted") => Err("账号删除未完成，可单独重试"),
+                    Some(a)
+                        if a["created_at"] != job["account_created_at"]
+                            || int(a, "root_id") != aid =>
+                    {
+                        Err("账号身份已变化，未执行删除")
+                    }
+                    Some(_) => scope(aid, state.rows.values().cloned().collect())
+                        .map_err(|_| "账号身份已变化，未执行删除"),
+                }
             };
-            let Ok(current_scope) = current_scope else {
-                return self
-                    .settle_deletion_state(
-                        &job,
-                        &["queued"],
-                        "failed",
-                        Some("账号身份已变化，未执行删除"),
-                    )
-                    .await;
+            let current_scope = match target_scope {
+                Ok(scope) => scope,
+                Err(reason) => {
+                    return self
+                        .settle_deletion_state(&job, &["queued"], "failed", Some(reason))
+                        .await;
+                }
             };
             let mut db = self.service.store.write().await?;
             let changed = exec(
@@ -476,11 +500,7 @@ impl App {
                 exec(
                     &mut db,
                     "INSERT INTO rust_deletion_scopes(deletion_id,digest,snapshot) VALUES(?,?,?) ON CONFLICT(deletion_id) DO NOTHING",
-                    &[
-                        json!(jid),
-                        current_scope["digest"].clone(),
-                        json!(dumps(&current_scope)),
-                    ],
+                    &[json!(jid), json!(""), json!(dumps(&current_scope))],
                 )
                 .await?;
             }

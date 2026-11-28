@@ -1761,19 +1761,46 @@ async fn delete_cycle_ids_rejects_concurrent_open_cycle_and_void_vendor_skips_re
     );
     assert!(web.rows("account_deletions").await.is_empty());
 
-    // Re-settling Period 1 WITHOUT `delete_cycle_ids` succeeds cleanly.
-    let (ok_resettle_status, _) = web
+    // Re-settling Period 1 WITHOUT `delete_cycle_ids` succeeds cleanly, or settling BOTH open periods [p1, p2]
+    // together in a single batch WITH `delete_cycle_ids` also succeeds cleanly because zero open cycles remain!
+    let p2_cycles: Vec<i64> = web
+        .rows("cycles")
+        .await
+        .into_iter()
+        .filter(|c| c["vendor_id"] == vendor_id && c["vendor_period_id"] != p1_id)
+        .map(|c| c["id"].as_i64().unwrap())
+        .collect();
+    let both_cycles: Vec<i64> = p1_cycles.iter().chain(p2_cycles.iter()).copied().collect();
+    let (_, both_preview) = web
+        .post(
+            &admin_session,
+            "/previews",
+            &json!({"ids": both_cycles, "end": "2025-02-15T00:00:00.000000+00:00"}),
+            "open-guard-both-preview",
+        )
+        .await;
+    let (ok_batch_delete_status, ok_batch_delete_body) = web
         .post(
             &admin_session,
             "/settlements",
             &json!({
-                "preview_id": p1_repreview["id"],
-                "renewals": []
+                "preview_id": both_preview["id"],
+                "renewals": [],
+                "delete_cycle_ids": both_cycles
             }),
-            "open-guard-p1-resettle-ok",
+            "open-guard-both-settle-delete",
         )
         .await;
-    assert_eq!(ok_resettle_status, StatusCode::OK);
+    assert_eq!(
+        ok_batch_delete_status,
+        StatusCode::OK,
+        "settling all open cycles of an account in one batch with delete_cycle_ids must succeed: {ok_batch_delete_body}"
+    );
+    assert_eq!(
+        ok_batch_delete_body["deletions"].as_array().unwrap().len(),
+        2,
+        "one deletion job per unique account_id must be enqueued"
+    );
 
     // 2. Item 4: Create a second group [300, 500], settle with full `delete_cycle_ids` (auto-archives group),
     // then simulate account 300 replaced by a recycled-ID account (new `created_at`) and account 500 reparented
@@ -1837,16 +1864,15 @@ async fn delete_cycle_ids_rejects_concurrent_open_cycle_and_void_vendor_skips_re
     }
     web.write_source(&source);
     web.app.service.sync(true).await.unwrap();
-    {
-        let mut db = web.app.service.store.write().await.unwrap();
-        sqlx::query(
-            "UPDATE accounts SET created_at='2026-06-01T00:00:00.000000+00:00' WHERE id=300",
-        )
-        .execute(&mut *db)
-        .await
-        .unwrap();
-        db.commit().await.unwrap();
-    }
+    assert_eq!(
+        web.rows("accounts")
+            .await
+            .into_iter()
+            .find(|a| a["id"] == 300)
+            .unwrap()["created_at"],
+        "2026-06-01T00:00:00.000000+00:00",
+        "Inventory::persist_seq must update accounts.created_at on recycled account IDs"
+    );
 
     let p2_settled_ver = web
         .rows("vendor_periods")
