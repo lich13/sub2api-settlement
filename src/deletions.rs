@@ -188,9 +188,44 @@ impl App {
         };
         drop(db);
         for job in jobs {
-            if self.probe_deletion(&job).await == "deleted" {
-                self.settle_deletion_state(&job, &["running", "verify"], "done", None)
+            match self.probe_deletion(&job).await {
+                "deleted" => {
+                    self.settle_deletion_state(&job, &["running", "verify"], "done", None)
+                        .await?;
+                }
+                "present" => {
+                    self.settle_deletion_state(
+                        &job,
+                        &["running", "verify"],
+                        "failed",
+                        Some("账号仍存在，请重试删除"),
+                    )
                     .await?;
+                }
+                "changed" => {
+                    self.settle_deletion_state(
+                        &job,
+                        &["running", "verify"],
+                        "failed",
+                        Some("账号身份已变化，未执行删除"),
+                    )
+                    .await?;
+                }
+                _ => {
+                    if job["status"] == "running" {
+                        self.settle_deletion_state(
+                            &job,
+                            &["running"],
+                            "verify",
+                            Some("删除结果待核验，请勿重复结算"),
+                        )
+                        .await?;
+                    }
+                    return Err(Error::new(
+                        503,
+                        "账号删除结果暂不可核验，请待源库恢复后重试",
+                    ));
+                }
             }
         }
         Ok(())
@@ -472,8 +507,14 @@ impl App {
             let Ok(token) = self.decrypt(text(&session, "token")) else {
                 continue;
             };
-            let Ok(actor) = self.validate(&token).await else {
-                continue;
+            let actor = match self.validate(&token).await {
+                Ok(actor) => actor,
+                Err(err) => {
+                    if err.status >= 500 {
+                        last_reason = "登录校验暂不可用，请稍后重试删除";
+                    }
+                    continue;
+                }
             };
             if actor["id"] != job["actor_id"] || actor["id"] != session["user_id"] {
                 last_reason = "管理员身份已变化，请重新登录后重试删除";

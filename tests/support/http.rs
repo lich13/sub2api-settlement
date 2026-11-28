@@ -254,6 +254,7 @@ impl HttpHarness {
     pub async fn rows(&self, table: &str) -> Vec<Value> {
         assert!(
             [
+                "accounts",
                 "audit",
                 "bill_imports",
                 "bill_previews",

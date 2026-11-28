@@ -723,9 +723,22 @@ impl Service {
         if rows.iter().any(|o| o["status"] != "pending") {
             return Err(Error::conflict("已有报已付或结清订单，不能作废"));
         }
+        if optional(
+            db,
+            "SELECT 1 AS found FROM account_deletions WHERE settlement_id=? AND status IN ('running','verify')",
+            &[json!(sid)],
+        )
+        .await?
+        .is_some()
+        {
+            return Err(Error::new(
+                503,
+                "账号删除结果暂不可核验，请待源库恢复后重试",
+            ));
+        }
         if let Some(job) = optional(
             db,
-            "SELECT * FROM account_deletions WHERE settlement_id=? AND status IN ('queued','running','verify','failed')",
+            "SELECT * FROM account_deletions WHERE settlement_id=? AND status IN ('queued','failed')",
             &[json!(sid)],
         )
         .await?

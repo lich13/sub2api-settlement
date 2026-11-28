@@ -667,6 +667,12 @@ export function SettleForm({
       (c.start_mode === "date_estimate" || c.start_mode === "minute_estimate"),
   );
 
+  async function handleSubConfirmed() {
+    setPendingPayload(null);
+    setError("");
+    await inspect();
+  }
+
   async function settle() {
     if (hasBillDraft) {
       setError("请先预览并确认已修改的计费依据");
@@ -816,7 +822,7 @@ export function SettleForm({
               </strong>
               <StartConfirmation
                 calculation={c}
-                onConfirmed={() => inspect()}
+                onConfirmed={handleSubConfirmed}
               />
             </div>
           ))}
@@ -838,7 +844,7 @@ export function SettleForm({
                   period={g}
                   cycles={groupCycles}
                   end={groupCycles.find((c) => c.end)?.end || cutoff}
-                  onConfirmed={() => inspect()}
+                  onConfirmed={handleSubConfirmed}
                 />
                 <div className="group-post-actions">
                   <label className="checkline renewal">
@@ -985,7 +991,7 @@ export function SettleForm({
                   cycle={cycle}
                   calculation={calculations.get(cycle.id)}
                   end={cutoff}
-                  onConfirmed={() => inspect()}
+                  onConfirmed={handleSubConfirmed}
                 />
               ))}
             </div>

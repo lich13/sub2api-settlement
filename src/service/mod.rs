@@ -86,6 +86,7 @@ impl Service {
         let state = self.sync_state.read().await;
         if let Some(mem_last) = &state.last_sync
             && db_last.as_str() == state.persisted_last_sync.as_deref()
+            && db_err.is_null() == state.sync_error.is_none()
         {
             let err = state.sync_error.as_ref().map_or(Value::Null, |e| json!(e));
             return Ok((json!(mem_last), err));

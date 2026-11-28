@@ -944,5 +944,56 @@ async fn differential_fingerprints_delete_vanished_buckets_and_idle_incremental_
         "flush_sync_state persists latest idle timestamp on shutdown"
     );
 
+    // Direct SQLite `meta('sync_error')` updates are never masked by cached in-memory `None`.
+    {
+        let mut db = app.service.store.write().await.unwrap();
+        sqlx::query("INSERT INTO meta(key,value) VALUES('sync_error','\"simulated-error\"') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        db.commit().await.unwrap();
+    }
+    {
+        let mut db = app.service.store.read().await.unwrap();
+        let (_, sync_err) = app.service.sync_health(&mut db).await.unwrap();
+        db.commit().await.unwrap();
+        assert_eq!(sync_err, json!("simulated-error"));
+    }
+
+    // If a row previously evicted from `rust_source_presence` reappears inside the 10-minute
+    // incremental window with identical `usage` fields, incremental sync re-stages and restores it.
+    let recent_row = usage(
+        3,
+        100,
+        101,
+        "3.00",
+        &minutes_before(&settlement::time::now(), 2),
+    );
+    write_fixture(
+        &fixture,
+        3,
+        &accounts,
+        &[initial_rows[0].clone(), recent_row.clone()],
+    );
+    sync_now(&app, true).await.unwrap();
+    {
+        let mut db = app.service.store.write().await.unwrap();
+        sqlx::query("DELETE FROM rust_source_presence WHERE id=3")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        db.commit().await.unwrap();
+    }
+    assert_eq!(
+        ids(&app, "SELECT id FROM rust_source_presence ORDER BY id").await,
+        vec![1]
+    );
+    sync_now(&app, false).await.unwrap();
+    assert_eq!(
+        ids(&app, "SELECT id FROM rust_source_presence ORDER BY id").await,
+        vec![1, 3],
+        "reappearing unchanged row in 10m incremental window must restore rust_source_presence"
+    );
+
     close_app(&app).await;
 }

@@ -310,4 +310,25 @@ test("admin settles an account group directly from local consumption, auto-archi
 
   await page.getByRole("navigation", { name: "结算导航" }).getByRole("button", { name: "账号成本" }).click();
   await expect(page.locator(".vendor-group").filter({ hasText: groupName })).toContainText("进行中");
+
+  // Tall form modal on a short 360x480 mobile viewport keeps both .modal-footer .form-error and action buttons visible without scrolling.
+  await page.setViewportSize({ width: 360, height: 480 });
+  await page.getByRole("button", { name: "新建账号组", exact: true }).click();
+  dialog = page.getByRole("dialog");
+  const modalBody = dialog.locator(".modal-body");
+  const overflowsVertically = await modalBody.evaluate((el) => el.scrollHeight > el.clientHeight && el.scrollTop === 0);
+  expect(overflowsVertically).toBe(true);
+  await dialog.getByLabel("账号组名称").fill("E2E_窄屏吸底报错校验");
+  await dialog.getByLabel("本期准确总成本（元）").fill("10.00");
+  await dialog.getByRole("button", { name: "保存", exact: true }).click();
+  const stickyError = dialog.locator(".modal-footer .form-error");
+  await expect(stickyError).toContainText("请选择待配置账号");
+  const errBox = await stickyError.boundingBox();
+  const saveBox = await dialog.locator(".modal-footer button.primary").boundingBox();
+  expect(errBox).not.toBeNull();
+  expect(saveBox).not.toBeNull();
+  expect(errBox!.y).toBeGreaterThanOrEqual(0);
+  expect(errBox!.y + errBox!.height).toBeLessThanOrEqual(480);
+  expect(saveBox!.y + saveBox!.height).toBeLessThanOrEqual(480);
+  await dialog.getByRole("button", { name: "取消", exact: true }).click();
 });

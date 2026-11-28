@@ -173,6 +173,7 @@ export type Calculation = {
 };
 export type VendorPeriod = {
   manual_basis?: ManualBasis;
+  manual_basis_id?: number | null;
   id: number; vendor_id: number; name: string; cost_fen: number; creditor_id: number;
   creditor_name?: string; start: string; end: string | null; bill_end?: string | null; start_mode?: StartMode;
   start_confirmed: boolean | number; version: number; status?: string;

@@ -356,7 +356,15 @@ impl App {
             Route::DeletionCancel(jid) => ("delete-cancel", Some(path_id(jid)?)),
             _ => return Err(Error::new(404, "Not Found")),
         };
-        if ["settle", "bill-confirm", "start-confirm", "delete-retry"].contains(&kind)
+        if [
+            "settle",
+            "void",
+            "bill-confirm",
+            "start-confirm",
+            "delete-retry",
+            "delete-cancel",
+        ]
+        .contains(&kind)
             || kind.contains("vendor")
         {
             admin(actor)?;

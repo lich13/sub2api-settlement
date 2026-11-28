@@ -804,24 +804,26 @@ export function VendorManager({
                 ))}
               </div>
             )}
-            <FormError error={error} />
-            <footer>
-              <button
-                type="button"
-                className="button"
-                disabled={busy}
-                onClick={close}
-              >
-                取消
-              </button>
-              <button className="button primary" disabled={busy}>
-                {busy
-                  ? "保存中…"
-                  : action === "renew"
-                    ? "确认整组续费"
-                    : "保存"}
-              </button>
-            </footer>
+            <div className="modal-footer">
+              <FormError error={error} />
+              <footer>
+                <button
+                  type="button"
+                  className="button"
+                  disabled={busy}
+                  onClick={close}
+                >
+                  取消
+                </button>
+                <button className="button primary" disabled={busy}>
+                  {busy
+                    ? "保存中…"
+                    : action === "renew"
+                      ? "确认整组续费"
+                      : "保存"}
+                </button>
+              </footer>
+            </div>
           </form>
         )}
       </div>
@@ -844,9 +846,10 @@ export function VendorBillPanel({
 }) {
   const [confirmedLocally, setConfirmedLocally] = useState(false);
   const startConfirmed = confirmedLocally || Boolean(period.start_confirmed);
-  const [open, setOpen] = useState(
-    !startConfirmed || !!period.bill_import_id || !!period.manual_basis,
+  const hasSavedBasis = Boolean(
+    period.bill_import_id || period.manual_basis || period.manual_basis_id,
   );
+  const [open, setOpen] = useState(!startConfirmed || hasSavedBasis);
   const [csv, setCsv] = useState("");
   const [fileName, setFileName] = useState("");
   const [preview, setPreview] = useState<VendorBillPreview | null>(null);
@@ -867,10 +870,10 @@ export function VendorBillPanel({
   );
 
   useEffect(() => {
-    if (!startConfirmed || period.bill_import_id || period.manual_basis) {
+    if (!startConfirmed || hasSavedBasis) {
       setOpen(true);
     }
-  }, [startConfirmed, period.bill_import_id, period.manual_basis]);
+  }, [startConfirmed, hasSavedBasis]);
 
   useEffect(() => {
     if (period.manual_basis && !manual.touched.current) {
@@ -1015,7 +1018,7 @@ export function VendorBillPanel({
     if (confirmingRef.current) return;
     invalidate();
     ++reads.current;
-    if (!period.bill_import_id && !period.manual_basis) {
+    if (!hasSavedBasis) {
       setCsv("");
       setFileName("");
       if (csvInput.current) csvInput.current.value = "";
@@ -1106,10 +1109,8 @@ export function VendorBillPanel({
         <div>
           <strong>{period.name} · 上游账单 / 补计（可选）</strong>
           <span>
-            {period.bill_import_id || period.manual_basis
-              ? "已设账单依据"
-              : "默认按本地消费分摊"}{" "}
-            · {money(period.cost_fen)}
+            {hasSavedBasis ? "已设账单依据" : "默认按本地消费分摊"} ·{" "}
+            {money(period.cost_fen)}
           </span>
         </div>
         <ChevronDown size={16} />
@@ -1139,9 +1140,7 @@ export function VendorBillPanel({
       <button
         type="button"
         className="button"
-        disabled={
-          busy || (!period.bill_import_id && !period.manual_basis && !hasDraft)
-        }
+        disabled={busy || (!hasSavedBasis && !hasDraft)}
         onClick={useLocalConsumption}
       >
         按本地消费比例分摊

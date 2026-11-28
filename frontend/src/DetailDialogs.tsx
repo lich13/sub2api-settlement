@@ -242,30 +242,32 @@ export function ConfirmActionDialog({
             </label>
           </>
         )}
-        <FormError error={error} />
-        <footer>
-          <button className="button" disabled={busy} onClick={onClose}>
-            取消
-          </button>
-          <button
-            className="button primary"
-            disabled={busy}
-            onClick={() =>
-              onSubmit(
-                confirm.payment
-                  ? {
-                      ...(paymentNote ? { note: paymentNote } : {}),
-                      ...(paymentReference
-                        ? { reference: paymentReference }
-                        : {}),
-                    }
-                  : undefined,
-              )
-            }
-          >
-            {busy ? "处理中…" : "确认"}
-          </button>
-        </footer>
+        <div className="modal-footer">
+          <FormError error={error} />
+          <footer>
+            <button className="button" disabled={busy} onClick={onClose}>
+              取消
+            </button>
+            <button
+              className="button primary"
+              disabled={busy}
+              onClick={() =>
+                onSubmit(
+                  confirm.payment
+                    ? {
+                        ...(paymentNote ? { note: paymentNote } : {}),
+                        ...(paymentReference
+                          ? { reference: paymentReference }
+                          : {}),
+                      }
+                    : undefined,
+                )
+              }
+            >
+              {busy ? "处理中…" : "确认"}
+            </button>
+          </footer>
+        </div>
       </div>
     </Modal>
   );

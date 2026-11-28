@@ -29,6 +29,9 @@ async fn postgres_source_uses_scoped_repeatable_read_only_cursor() {
     if let Err(message) = run_postgres_source_case(&url).await {
         panic!("{message}");
     }
+    if let Err(message) = run_postgres_daily_sync_case(&url).await {
+        panic!("{message}");
+    }
 }
 
 struct FixtureNames {
@@ -1131,4 +1134,194 @@ fn sql_failure(label: &str, error: &sqlx::Error) -> String {
         Some(code) => format!("{label} failed (SQLSTATE {code})"),
         None => format!("{label} failed (PostgreSQL client/transport error)"),
     }
+}
+
+async fn run_postgres_daily_sync_case(admin_url: &str) -> TestResult<()> {
+    let admin_options = PgConnectOptions::from_str(admin_url)
+        .map_err(|error| sql_failure("parse TEST_POSTGRES_URL", &error))?;
+    let admin = PgPoolOptions::new()
+        .max_connections(5)
+        .acquire_timeout(Duration::from_secs(8))
+        .connect_with(admin_options.clone())
+        .await
+        .map_err(|error| sql_failure("connect isolated PostgreSQL test database", &error))?;
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&admin)
+        .await
+        .map_err(|error| sql_failure("read test database name", &error))?;
+    let names = FixtureNames::new();
+
+    let setup = create_fixture(&admin, &admin_options, &database, &names).await;
+    let result = match setup {
+        Ok(source_url) => exercise_daily_sync(&admin, &source_url, &names).await,
+        Err(error) => Err(error),
+    };
+    let cleanup = drop_fixture(&admin, &database, &names).await;
+    admin.close().await;
+
+    match (result, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(test_error), Ok(())) => Err(test_error),
+        (Ok(()), Err(cleanup_error)) => Err(cleanup_error),
+        (Err(test_error), Err(cleanup_error)) => Err(format!(
+            "{test_error}; fixture cleanup also failed: {cleanup_error}"
+        )),
+    }
+}
+
+async fn exercise_daily_sync(
+    admin: &PgPool,
+    source_url: &str,
+    names: &FixtureNames,
+) -> TestResult<()> {
+    let temp = tempfile::TempDir::new().map_err(|e| format!("tempdir failed: {e}"))?;
+    let mut cfg = config(source_url);
+    cfg.data_dir = temp.path().join("data");
+    cfg.assets = temp.path().join("assets");
+    cfg.read_only = false;
+
+    let app = settlement::http::App::new(cfg)
+        .await
+        .map_err(|e| format!("App::new failed: {}", e.message))?;
+    let run_result: TestResult<()> = async {
+        app.service
+            .sync(true)
+            .await
+            .map_err(|e| format!("initial full PG sync failed: {}", e.message))?;
+
+        let read_fps = || async {
+            let mut db = app
+                .service
+                .store
+                .read()
+                .await
+                .map_err(|e| format!("store read: {}", e.message))?;
+            let rows = sqlx::query(
+                "SELECT account_id, day, record_count FROM rust_usage_fingerprints ORDER BY account_id, day",
+            )
+            .fetch_all(&mut *db)
+            .await
+            .map_err(|e| format!("query fingerprints: {e}"))?;
+            db.commit()
+                .await
+                .map_err(|e| format!("commit read: {e}"))?;
+            Ok::<Vec<(i64, String, i64)>, String>(
+                rows.into_iter()
+                    .map(|r| {
+                        (
+                            r.get::<i64, _>("account_id"),
+                            r.get::<String, _>("day"),
+                            r.get::<i64, _>("record_count"),
+                        )
+                    })
+                    .collect(),
+            )
+        };
+
+        check(
+            read_fps().await?
+                == vec![
+                    (101, "2026-01-15".to_owned(), 1025),
+                    (102, "2026-01-15".to_owned(), 1025),
+                    (102, "2026-03-15".to_owned(), 1),
+                    (103, "2026-01-15".to_owned(), 1),
+                ],
+            "initial full PG sync did not populate expected day fingerprints",
+        )?;
+
+        let schema = ident(&names.schema);
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {schema}.usage_logs SET total_cost = 11.5000 WHERE id = 30000"
+        )))
+        .execute(admin)
+        .await
+        .map_err(|e| sql_failure("update PG bucket 103/2026-01-15", &e))?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {schema}.usage_logs WHERE id = 40000"
+        )))
+        .execute(admin)
+        .await
+        .map_err(|e| sql_failure("delete PG bucket 101/2026-03-15", &e))?;
+
+        {
+            let mut db = app
+                .service
+                .store
+                .write()
+                .await
+                .map_err(|e| format!("store write: {}", e.message))?;
+            sqlx::query(
+                "UPDATE rust_sync_state SET last_reconciled = '2000-01-01T00:00:00.000000+00:00' WHERE id = 1",
+            )
+            .execute(&mut *db)
+            .await
+            .map_err(|e| format!("expire last_reconciled: {e}"))?;
+            db.commit()
+                .await
+                .map_err(|e| format!("commit last_reconciled: {e}"))?;
+        }
+
+        *app.service.sync_lock.lock().await = None;
+        app.service
+            .sync(false)
+            .await
+            .map_err(|e| format!("daily PG fingerprint delta sync failed: {}", e.message))?;
+
+        let (last_mode, scanned_rows, updated_amount): (String, i64, String) = {
+            let mut db = app
+                .service
+                .store
+                .read()
+                .await
+                .map_err(|e| format!("store read after daily: {}", e.message))?;
+            let state_row =
+                sqlx::query("SELECT mode, scanned_rows FROM rust_sync_state WHERE id = 1")
+                    .fetch_one(&mut *db)
+                    .await
+                    .map_err(|e| format!("read rust_sync_state: {e}"))?;
+            let amount: String =
+                sqlx::query_scalar("SELECT amount FROM usage WHERE id = 30000")
+                    .fetch_one(&mut *db)
+                    .await
+                    .map_err(|e| format!("read updated usage 30000: {e}"))?;
+            db.commit()
+                .await
+                .map_err(|e| format!("commit read after daily: {e}"))?;
+            (
+                state_row.get("mode"),
+                state_row.get("scanned_rows"),
+                amount,
+            )
+        };
+
+        check(
+            last_mode == "daily",
+            format!("expected daily sync mode, got {last_mode}"),
+        )?;
+        check(
+            scanned_rows == 1,
+            format!(
+                "expected daily delta sync to scan only 1 row in changed bucket, got {scanned_rows}"
+            ),
+        )?;
+        check(
+            updated_amount == "11.5000" || updated_amount == "11.5",
+            format!("expected updated amount 11.5000, got {updated_amount}"),
+        )?;
+        check(
+            read_fps().await?
+                == vec![
+                    (101, "2026-01-15".to_owned(), 1025),
+                    (102, "2026-01-15".to_owned(), 1025),
+                    (103, "2026-01-15".to_owned(), 1),
+                ],
+            "daily PG fingerprint delta sync did not delete vanished 2026-03-15 bucket while retaining unchanged 2026-01-15",
+        )?;
+        Ok(())
+    }
+    .await;
+
+    app.service.source.close().await;
+    app.service.store.close().await;
+    run_result
 }

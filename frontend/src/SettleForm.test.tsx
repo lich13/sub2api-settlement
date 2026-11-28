@@ -898,6 +898,103 @@ describe("SettleForm preview integration", () => {
       dom.host!.querySelector("dialog")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     expect(close).not.toHaveBeenCalled();
+
+    // Clicking "按本地消费比例分摊" on Group A resets its saved bill basis via PATCH cost_source:"manual" and unlocks settle.
+    const localBtnA = Array.from(panels[0].querySelectorAll("button")).find(b => b.textContent?.trim() === "按本地消费比例分摊")!;
+    await click(localBtnA);
+    await advance(0);
+    expect(button("确认结算").disabled).toBe(false);
+  });
+
+  it("clears stale 5xx pendingPayload when confirming a sub-panel so settle uses the refreshed preview", async () => {
+    vi.useFakeTimers();
+    let startConfirmed = true;
+    let billConfirmed = false;
+    let settleCalls = 0;
+    const submittedPayloads: Record<string, unknown>[] = [];
+    const single = () => cycle({
+      id: 9,
+      version: billConfirmed ? 2 : 1,
+      start_confirmed: startConfirmed,
+      bill_import_id: billConfirmed ? 77 : null,
+    });
+
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      const path = String(input);
+      if (path.endsWith("/previews")) {
+        const current = single();
+        return response({
+          id: billConfirmed ? "preview-after-subconfirm" : "preview-before-503",
+          expires_at: new Date(Date.now() + 120_000).toISOString(),
+          cycles: [calculation(current, { can_settle: true })],
+        });
+      }
+      if (path.endsWith("/cycles/9/bill-previews")) {
+        return response({
+          id: "bill-preview-9",
+          cost_fen: 12_345,
+          total: "123.45",
+          matched_amount: "123.45",
+          unmatched_amount: "0",
+          matched_count: 1,
+          unmatched_count: 0,
+          outside_count: 0,
+          outside_amount: "0",
+          local_unmatched_count: 0,
+          record_count: 1,
+          file_name: "c9.csv",
+          end: "2026-10-01T00:00:00Z",
+          version: 1,
+          allocations: [],
+          can_confirm: true,
+        });
+      }
+      if (path.endsWith("/cycles/9/bill-confirm")) {
+        billConfirmed = true;
+        return response({ id: 9, version: 2, import_id: 77 });
+      }
+      if (path.endsWith("/settlements")) {
+        settleCalls += 1;
+        submittedPayloads.push(JSON.parse(String(init?.body || "{}")));
+        if (settleCalls === 1) {
+          return response({ error: "上游暂时不可用" }, 503);
+        }
+        return response({ ok: true });
+      }
+      return response({});
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    await render(<SettleForm {...formProps({ ids: [9], cycles: [single()] })} />);
+    await advance(0);
+    await click(button("确认结算"));
+    expect(button("重试结算").disabled).toBe(false);
+
+    // Confirming an upstream bill mutates cycle version and refreshes preview -> must clear stale 5xx pendingPayload!
+    const billPanel = dom.host!.querySelector<HTMLElement>(".bill-import")!;
+    const fileInput = billPanel.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const csv = "timestamp,cost\n2026-09-20T00:00:00Z,123.45\n";
+    Object.defineProperty(fileInput, "files", {
+      configurable: true,
+      value: [{ name: "c9.csv", size: csv.length, text: async () => csv }],
+    });
+    await act(async () => {
+      fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await advance(0);
+    const confirmBill = Array.from(billPanel.querySelectorAll("button")).find(b => b.textContent?.trim() === "确认替换成本")!;
+    await click(confirmBill);
+    await advance(0);
+
+    expect(
+      Array.from(dom.host!.querySelectorAll("button")).some(b => b.textContent?.trim() === "重试结算"),
+    ).toBe(false);
+    await click(button("确认结算"));
+    expect(submittedPayloads).toHaveLength(2);
+    expect(submittedPayloads[0].preview_id).toBe("preview-before-503");
+    expect(submittedPayloads[1].preview_id).toBe("preview-after-subconfirm");
   });
 
   it("disables start-confirm inputs during in-flight POST mutations and always delivers onConfirmed", async () => {

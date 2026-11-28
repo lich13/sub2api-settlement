@@ -1282,3 +1282,365 @@ async fn vendor_group_full_delete_auto_archives_and_void_vendor_restores_all_and
     assert_eq!(next_open["members"].as_array().unwrap().len(), 1);
     assert_eq!(next_open["members"][0]["account_id"], 100);
 }
+
+#[tokio::test]
+async fn vendor_group_void_blocks_on_unverifiable_deletion_and_reconciles_partial_upstream_deletion()
+ {
+    use axum::http::StatusCode;
+    let web = support::http::HttpHarness::new().await;
+    let admin_session = web.login("fixture-admin-token", 1).await;
+    let user_session = web.login("fixture-creditor-token", 2).await;
+
+    let (create_status, vendor) = web
+        .post(
+            &admin_session,
+            "/vendors",
+            &json!({
+                "name": "Verify reconcile group",
+                "cost": "6.00",
+                "creditor_id": 2,
+                "account_ids": [100, 200],
+                "start": START,
+                "start_mode": "exact"
+            }),
+            "verify-group-create",
+        )
+        .await;
+    assert_eq!(create_status, StatusCode::OK);
+    let vendor_id = vendor["id"].as_i64().unwrap();
+    let period_id = vendor["period"]["id"].as_i64().unwrap();
+    let cycles = web.rows("cycles").await;
+    let c100 = cycles.iter().find(|m| m["account_id"] == 100).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let c200 = cycles.iter().find(|m| m["account_id"] == 200).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let (_, preview) = web
+        .post(
+            &admin_session,
+            "/previews",
+            &json!({"ids": [c100, c200], "end": END}),
+            "verify-group-preview",
+        )
+        .await;
+    let (settle_status, _) = web
+        .post(
+            &admin_session,
+            "/settlements",
+            &json!({
+                "preview_id": preview["id"],
+                "renewals": [],
+                "delete_cycle_ids": [c100, c200]
+            }),
+            "verify-group-settle",
+        )
+        .await;
+    assert_eq!(settle_status, StatusCode::OK);
+
+    // Put both group deletion jobs into 'verify' while source DB is unreachable ("unknown").
+    {
+        let mut db = web.app.service.store.write().await.unwrap();
+        sqlx::query("UPDATE account_deletions SET status='verify',error='确认超时，等待核验'")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        db.commit().await.unwrap();
+    }
+    let valid_bytes = std::fs::read(&web.fixture_path).unwrap();
+    std::fs::write(&web.fixture_path, b"not-json").unwrap();
+    let period_ver = web
+        .rows("vendor_periods")
+        .await
+        .into_iter()
+        .find(|p| p["id"] == period_id)
+        .unwrap()["version"]
+        .as_i64()
+        .unwrap();
+
+    let (non_admin_status, _) = web
+        .post(
+            &user_session,
+            &format!("/vendor-periods/{period_id}/void"),
+            &json!({"version": period_ver}),
+            "verify-group-user-void",
+        )
+        .await;
+    assert_eq!(non_admin_status, StatusCode::FORBIDDEN);
+
+    let (offline_status, offline_body) = web
+        .post(
+            &admin_session,
+            &format!("/vendor-periods/{period_id}/void"),
+            &json!({"version": period_ver}),
+            "verify-group-offline-void",
+        )
+        .await;
+    assert_eq!(
+        offline_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "void-vendor must refuse with 503 while verify outcome is unknown: {offline_body}"
+    );
+    assert!(
+        web.rows("account_deletions")
+            .await
+            .iter()
+            .all(|r| r["status"] == "verify"),
+        "verify jobs must remain intact while source is unreachable"
+    );
+    assert!(
+        web.rows("vendors")
+            .await
+            .into_iter()
+            .find(|v| v["id"] == vendor_id)
+            .unwrap()["archived_at"]
+            .is_string()
+    );
+
+    // Source recovers: account 100 (+ shadows 101, 102) was actually deleted upstream, while 200 is still present!
+    let mut partial_source: Value = serde_json::from_slice(&valid_bytes).unwrap();
+    for account in partial_source["accounts"].as_array_mut().unwrap() {
+        if [100, 101, 102].contains(&account["id"].as_i64().unwrap_or(0)) {
+            account["deleted"] = json!(true);
+        }
+    }
+    web.write_source(&partial_source);
+
+    let (void_status, void_body) = web
+        .post(
+            &admin_session,
+            &format!("/vendor-periods/{period_id}/void"),
+            &json!({"version": period_ver}),
+            "verify-group-partial-void",
+        )
+        .await;
+    assert_eq!(
+        void_status,
+        StatusCode::OK,
+        "void-vendor reconciles partial upstream deletion cleanly: {void_body}"
+    );
+
+    let jobs = web.rows("account_deletions").await;
+    assert_eq!(
+        jobs.iter().find(|r| r["account_id"] == 100).unwrap()["status"],
+        "done",
+        "upstream-deleted member 100 must settle to done, not cancelled"
+    );
+    assert_eq!(
+        jobs.iter().find(|r| r["account_id"] == 200).unwrap()["status"],
+        "cancelled",
+        "still-present member 200 must transition failed -> cancelled"
+    );
+    assert_eq!(
+        web.rows("accounts")
+            .await
+            .into_iter()
+            .find(|a| a["id"] == 100)
+            .unwrap()["deleted"],
+        1
+    );
+
+    let (_, vendors_res) = web.get(&admin_session, "/vendors").await;
+    let restored = vendors_res["vendors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == vendor_id)
+        .unwrap();
+    assert!(restored["archived_at"].is_null());
+    let live_members = restored["current_members"].as_array().unwrap();
+    assert_eq!(
+        live_members.len(),
+        1,
+        "deleted account 100 must NOT be re-bound into profiles: {live_members:?}"
+    );
+    assert_eq!(live_members[0]["account_id"], 200);
+    for cid in [c100, c200] {
+        let row = web
+            .rows("cycles")
+            .await
+            .into_iter()
+            .find(|c| c["id"] == cid)
+            .unwrap();
+        assert_eq!(row["status"], "open");
+        assert_eq!(row["cost_fen"], 0);
+    }
+}
+
+#[tokio::test]
+async fn mixed_batch_settlement_combines_local_and_bill_groups_standalone_cycle_and_expense() {
+    let harness = Harness::new().await;
+
+    // Group A ([300, 400]): direct local_consumption, partial delete [c400] + group renewal.
+    let group_a = mutate(
+        &harness,
+        "mixed-group-a",
+        "create-vendor",
+        &json!({
+            "name": "Mixed Local Group A",
+            "cost": "10.00",
+            "creditor_id": 2,
+            "account_ids": [300, 400],
+            "start": START,
+            "start_mode": "exact"
+        }),
+    )
+    .await
+    .unwrap();
+    let vendor_a_id = group_a["id"].as_i64().unwrap();
+    let period_a_id = group_a["period"]["id"].as_i64().unwrap();
+    let c300 = cycle_for_account(&harness, 300).await;
+    let c400 = cycle_for_account(&harness, 400).await;
+
+    // Group B ([100, 200]): upstream CSV bill, full delete [c100, c200], no renewal -> auto-archives.
+    let group_b = create_group(&harness, &[100, 200], "mixed-group-b").await;
+    let vendor_b_id = group_b["id"].as_i64().unwrap();
+    let period_b = period_from_vendor(&group_b);
+    confirm_vendor_bill(&harness, &period_b).await;
+    let c100 = cycle_for_account(&harness, 100).await;
+    let c200 = cycle_for_account(&harness, 200).await;
+
+    // Standalone cycle (500) + Fixed Expense.
+    let cycle_500 = mutate(
+        &harness,
+        "mixed-cycle-500",
+        "create",
+        &json!({
+            "account_id": 500,
+            "name": "Standalone 500",
+            "cost": "4.00",
+            "creditor_id": 2,
+            "start": START,
+            "start_mode": "exact"
+        }),
+    )
+    .await
+    .unwrap();
+    let c500 = cycle_500["id"].as_i64().unwrap();
+
+    let expense = mutate(
+        &harness,
+        "mixed-expense",
+        "create-expense",
+        &json!({
+            "name": "Shared Domain",
+            "cost": "3.00",
+            "incurred_on": "2025-01-15",
+            "creditor_id": 2,
+            "allocation_mode": "equal",
+            "members": [{"user_id": 2}, {"user_id": 3}, {"user_id": 4}]
+        }),
+    )
+    .await
+    .unwrap();
+    let exp_id = expense["id"].as_i64().unwrap();
+
+    let period_a_row = vendor_period_row(&harness, period_a_id).await;
+    let preview = harness
+        .app
+        .service
+        .preview(
+            &admin(),
+            &json!({
+                "ids": [c300, c400, c100, c200, c500],
+                "expense_ids": [exp_id],
+                "end": END
+            }),
+        )
+        .await
+        .expect("mixed batch preview");
+    let payload = json!({
+        "preview_id": preview["id"],
+        "renewals": [{"cycle_id": c500, "cost": "4.50", "creditor_id": 2}],
+        "vendor_renewals": [{
+            "period_id": period_a_id,
+            "version": period_a_row["version"],
+            "cost": "9.00",
+            "creditor_id": 2
+        }],
+        "delete_cycle_ids": [c400, c100, c200]
+    });
+    let prepared = harness
+        .app
+        .service
+        .prepare_settlement(&admin(), &payload)
+        .await
+        .expect("prepare mixed batch settlement");
+    let settled = harness
+        .app
+        .service
+        .mutate(
+            &admin(),
+            "mixed-batch-settle",
+            "settle",
+            &payload,
+            prepared,
+            None,
+        )
+        .await
+        .expect("execute mixed batch settlement");
+    assert_eq!(settled["deletions"].as_array().unwrap().len(), 3);
+    assert!(
+        settled["settlements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["next_cycle"].is_i64())
+    );
+    assert_eq!(settled["vendor_renewals"].as_array().unwrap().len(), 1);
+
+    let vendors = harness.app.service.vendors(&admin()).await.unwrap()["vendors"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let va = vendors.iter().find(|v| v["id"] == vendor_a_id).unwrap();
+    let vb = vendors.iter().find(|v| v["id"] == vendor_b_id).unwrap();
+    assert!(va["archived_at"].is_null());
+    assert_eq!(va["current_members"].as_array().unwrap().len(), 1);
+    assert_eq!(va["current_members"][0]["account_id"], 300);
+    assert!(
+        vb["archived_at"].is_string(),
+        "Group B with full deletion and no renewal auto-archives inside mixed batch"
+    );
+
+    // Voiding ONLY the standalone cycle's settlement succeeds and leaves Group A, Group B, and Expense settled.
+    let settlements = harness.rows("settlements").await;
+    let sid_100 = settlements.iter().find(|s| s["cycle_id"] == c100).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert_error(
+        mutate(
+            &harness,
+            "mixed-void-group-member",
+            &format!("void:{sid_100}"),
+            &json!({}),
+        )
+        .await,
+        409,
+        "账号组结算必须整组作废",
+    );
+    let sid_500 = settlements.iter().find(|s| s["cycle_id"] == c500).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    mutate(
+        &harness,
+        "mixed-void-500",
+        &format!("void:{sid_500}"),
+        &json!({}),
+    )
+    .await
+    .expect("void standalone cycle from mixed batch");
+    assert_eq!(cycle_row(&harness, c500).await["status"], "open");
+    assert_eq!(cycle_row(&harness, c300).await["status"], "settled");
+    assert_eq!(cycle_row(&harness, c100).await["status"], "settled");
+    assert_eq!(
+        harness
+            .rows("expenses")
+            .await
+            .into_iter()
+            .find(|e| e["id"] == exp_id)
+            .unwrap()["status"],
+        "settled"
+    );
+}

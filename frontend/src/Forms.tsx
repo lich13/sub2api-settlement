@@ -302,23 +302,25 @@ export function CycleForm({
             )}
           </>
         )}
-        <FormError error={error} />
-        <footer>
-          <button
-            type="button"
-            className="button"
-            disabled={busy}
-            onClick={close}
-          >
-            取消
-          </button>
-          <button
-            className="button primary"
-            disabled={busy || (upgrade && !account?.profile_version)}
-          >
-            {busy ? "保存中…" : upgrade ? "升级付费" : "保存"}
-          </button>
-        </footer>
+        <div className="modal-footer">
+          <FormError error={error} />
+          <footer>
+            <button
+              type="button"
+              className="button"
+              disabled={busy}
+              onClick={close}
+            >
+              取消
+            </button>
+            <button
+              className="button primary"
+              disabled={busy || (upgrade && !account?.profile_version)}
+            >
+              {busy ? "保存中…" : upgrade ? "升级付费" : "保存"}
+            </button>
+          </footer>
+        </div>
       </form>
     </Modal>
   );
@@ -612,20 +614,22 @@ export function ExpenseForm({
             合计 {total.toFixed(2)}%
           </p>
         )}
-        <FormError error={error} />
-        <footer>
-          <button
-            type="button"
-            className="button"
-            disabled={busy}
-            onClick={close}
-          >
-            取消
-          </button>
-          <button className="button primary" disabled={busy}>
-            {busy ? "保存中…" : "保存"}
-          </button>
-        </footer>
+        <div className="modal-footer">
+          <FormError error={error} />
+          <footer>
+            <button
+              type="button"
+              className="button"
+              disabled={busy}
+              onClick={close}
+            >
+              取消
+            </button>
+            <button className="button primary" disabled={busy}>
+              {busy ? "保存中…" : "保存"}
+            </button>
+          </footer>
+        </div>
       </form>
     </Modal>
   );

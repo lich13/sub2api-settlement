@@ -508,7 +508,8 @@ impl Service {
                 let mut db = self.store.conn().await?;
                 let existing_rows = sqlx::query(
                     "SELECT u.id,u.account_id,u.root_id,u.user_id,u.amount,u.created_at,d.payload \
-                     FROM usage u LEFT JOIN usage_details d ON d.usage_id=u.id \
+                     FROM usage u JOIN rust_source_presence p ON p.id=u.id \
+                     LEFT JOIN usage_details d ON d.usage_id=u.id \
                      WHERE u.id IN (SELECT value FROM json_each(?))",
                 )
                 .bind(&ids_json)

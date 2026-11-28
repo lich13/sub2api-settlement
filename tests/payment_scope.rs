@@ -399,6 +399,7 @@ async fn verify_offline_creates_no_audit_spam_multi_session_falls_back_and_void_
     struct UpstreamState {
         fixture_path: std::path::PathBuf,
         expire_first_token: Arc<AtomicBool>,
+        auth_503: Arc<AtomicBool>,
         delete_200_calls: Arc<AtomicUsize>,
     }
 
@@ -406,6 +407,12 @@ async fn verify_offline_creates_no_audit_spam_multi_session_falls_back_and_void_
         State(state): State<UpstreamState>,
         headers: HeaderMap,
     ) -> (StatusCode, Json<Value>) {
+        if state.auth_503.load(Ordering::SeqCst) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"code": 503, "message": "upstream unavailable"})),
+            );
+        }
         let token = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
@@ -421,6 +428,12 @@ async fn verify_offline_creates_no_audit_spam_multi_session_falls_back_and_void_
                 StatusCode::OK,
                 Json(
                     json!({"code":0,"data":{"id":1,"username":"Fixture Admin","role":"admin","status":"active"}}),
+                ),
+            ),
+            "Bearer user-token" => (
+                StatusCode::OK,
+                Json(
+                    json!({"code":0,"data":{"id":2,"username":"Fixture Creditor","role":"user","status":"active"}}),
                 ),
             ),
             _ => (StatusCode::UNAUTHORIZED, Json(json!({"code": 1}))),
@@ -455,6 +468,7 @@ async fn verify_offline_creates_no_audit_spam_multi_session_falls_back_and_void_
 
     let shared_path = Arc::new(std::sync::Mutex::new(std::path::PathBuf::new()));
     let expire_first_token = Arc::new(AtomicBool::new(false));
+    let auth_503 = Arc::new(AtomicBool::new(false));
     let delete_200_calls = Arc::new(AtomicUsize::new(0));
     let router = Router::new()
         .route(
@@ -462,11 +476,13 @@ async fn verify_offline_creates_no_audit_spam_multi_session_falls_back_and_void_
             get({
                 let path_holder = shared_path.clone();
                 let expire_flag = expire_first_token.clone();
+                let auth_503_flag = auth_503.clone();
                 let calls_flag = delete_200_calls.clone();
                 move |headers| {
                     let st = UpstreamState {
                         fixture_path: path_holder.lock().unwrap().clone(),
                         expire_first_token: expire_flag.clone(),
+                        auth_503: auth_503_flag.clone(),
                         delete_200_calls: calls_flag.clone(),
                     };
                     upstream_auth(State(st), headers)
@@ -478,11 +494,13 @@ async fn verify_offline_creates_no_audit_spam_multi_session_falls_back_and_void_
             axum::routing::delete({
                 let path_holder = shared_path.clone();
                 let expire_flag = expire_first_token.clone();
+                let auth_503_flag = auth_503.clone();
                 let calls_flag = delete_200_calls.clone();
                 move |headers, id| {
                     let st = UpstreamState {
                         fixture_path: path_holder.lock().unwrap().clone(),
                         expire_first_token: expire_flag.clone(),
+                        auth_503: auth_503_flag.clone(),
                         delete_200_calls: calls_flag.clone(),
                     };
                     upstream_delete_account(State(st), headers, id)
@@ -499,6 +517,7 @@ async fn verify_offline_creates_no_audit_spam_multi_session_falls_back_and_void_
 
     let session_expired = web.login("expired-admin-token", 1).await;
     let session_valid = web.login("valid-admin-token", 1).await;
+    let session_user = web.login("user-token", 2).await;
 
     // 1. Multi-session fallback: settle cycle 200 with session_expired, then expire its upstream token.
     let c200 = create_cycle(&web.app, 200, "fallback-cycle-200").await["id"]
@@ -590,7 +609,108 @@ async fn verify_offline_creates_no_audit_spam_multi_session_falls_back_and_void_
         "offline verify must not spam duplicate audit rows"
     );
 
-    // 3. Void vs external deletion race: upstream source shows account 100 & shadows deleted while job is still 'verify'.
+    // 2b. While source is offline ("unknown"), non-admin void is rejected 403 immediately before touching
+    // deletion_lock/reconcile, and admin void returns 503 preserving the 'verify' job intact!
+    let sid_100 = web
+        .rows("settlements")
+        .await
+        .into_iter()
+        .find(|s| s["cycle_id"] == c100 && s["status"] == "active")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let (user_void_status, _) = web
+        .post(
+            &session_user,
+            &format!("/settlements/{sid_100}/void"),
+            &json!({}),
+            "non-admin-void-offline-100",
+        )
+        .await;
+    assert_eq!(user_void_status, StatusCode::FORBIDDEN);
+    let (offline_void_status, offline_void_res) = web
+        .post(
+            &session_valid,
+            &format!("/settlements/{sid_100}/void"),
+            &json!({}),
+            "admin-void-offline-100",
+        )
+        .await;
+    assert_eq!(
+        offline_void_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "void must refuse with 503 when verify job outcome is unknown: {offline_void_res}"
+    );
+    assert_eq!(
+        web.rows("account_deletions")
+            .await
+            .into_iter()
+            .find(|r| r["id"] == job_100)
+            .unwrap()["status"],
+        "verify",
+        "verify job must NOT be wiped to cancelled while source is unreachable"
+    );
+
+    // 2c. Source recovers and shows account 100 still present -> void reconciles 'verify' -> 'failed' -> 'cancelled' and reopens cycle.
+    std::fs::write(&web.fixture_path, &valid_source_bytes).unwrap();
+    let (present_void_status, present_void_res) = web
+        .post(
+            &session_valid,
+            &format!("/settlements/{sid_100}/void"),
+            &json!({}),
+            "void-reconciles-present-100",
+        )
+        .await;
+    assert_eq!(
+        present_void_status,
+        StatusCode::OK,
+        "void cancels verify job once source confirms account is still present: {present_void_res}"
+    );
+    assert_eq!(
+        web.rows("account_deletions")
+            .await
+            .into_iter()
+            .find(|r| r["id"] == job_100)
+            .unwrap()["status"],
+        "cancelled"
+    );
+
+    // 2d. Re-settle c100 and trigger transient upstream auth 503 during delete_upstream -> records transient message, not credential blame.
+    let p100_b = cycle_preview(&web, &session_valid, c100, "verify-race-preview-100-b").await;
+    let (s100_b_status, s100_b_res) = web
+        .post(
+            &session_valid,
+            "/settlements",
+            &json!({"preview_id": p100_b["id"], "renewals": [], "delete_cycle_ids": [c100]}),
+            "verify-race-settle-100-b",
+        )
+        .await;
+    assert_eq!(s100_b_status, StatusCode::OK);
+    let job_100_b = s100_b_res["deletions"][0]["id"].as_i64().unwrap();
+    auth_503.store(true, Ordering::SeqCst);
+    web.app.pending_deletions().await.unwrap();
+    auth_503.store(false, Ordering::SeqCst);
+    let failed_503_row = web
+        .rows("account_deletions")
+        .await
+        .into_iter()
+        .find(|r| r["id"] == job_100_b)
+        .unwrap();
+    assert_eq!(failed_503_row["status"], "failed");
+    assert_eq!(failed_503_row["error"], "登录校验暂不可用，请稍后重试删除");
+
+    // 3. Void vs external deletion race: job_100_b is 'verify' while upstream source shows account 100 & shadows deleted.
+    {
+        let mut db = web.app.service.store.write().await.unwrap();
+        sqlx::query(
+            "UPDATE account_deletions SET status='verify',error='确认超时，等待核验' WHERE id=?",
+        )
+        .bind(job_100_b)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+        db.commit().await.unwrap();
+    }
     let mut deleted_source: Value = serde_json::from_slice(&valid_source_bytes).unwrap();
     for account in deleted_source["accounts"].as_array_mut().unwrap() {
         if [100, 101, 102].contains(&account["id"].as_i64().unwrap_or(0)) {
@@ -598,19 +718,19 @@ async fn verify_offline_creates_no_audit_spam_multi_session_falls_back_and_void_
         }
     }
     web.write_source(&deleted_source);
-    let c100_version = web
-        .rows("cycles")
+    let sid_100_b = web
+        .rows("settlements")
         .await
         .into_iter()
-        .find(|c| c["id"] == c100)
-        .unwrap()["version"]
+        .find(|s| s["cycle_id"] == c100 && s["status"] == "active")
+        .unwrap()["id"]
         .as_i64()
         .unwrap();
     let (void_status, void_res) = web
         .post(
             &session_valid,
-            &format!("/settlements/{c100}/void"),
-            &json!({"version": c100_version}),
+            &format!("/settlements/{sid_100_b}/void"),
+            &json!({}),
             "void-reconciles-verify-100",
         )
         .await;
@@ -623,7 +743,7 @@ async fn verify_offline_creates_no_audit_spam_multi_session_falls_back_and_void_
         .rows("account_deletions")
         .await
         .into_iter()
-        .find(|r| r["id"] == job_100)
+        .find(|r| r["id"] == job_100_b)
         .unwrap();
     assert_eq!(reconciled_100["status"], "done");
     assert_eq!(
