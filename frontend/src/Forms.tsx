@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
-import ArrowUpRight from "lucide-react/icons/arrow-up-right";
-import CircleAlert from "lucide-react/icons/circle-alert";
-import CircleCheck from "lucide-react/icons/circle-check";
-import Clock3 from "lucide-react/icons/clock-3";
-import ReceiptText from "lucide-react/icons/receipt-text";
-import X from "lucide-react/icons/x";
+import {
+  ArrowUpRight,
+  CircleAlert,
+  CircleCheck,
+  Clock3,
+  ReceiptText,
+  X,
+} from "./Icons";
 import {
   api,
   money,
@@ -26,8 +28,7 @@ import type {
   StartMode,
   Share,
 } from "./types";
-import { Modal } from "./Modal";
-import { Select } from "./Select";
+import { Modal, Select } from "./Modal";
 
 const statusName: Record<string, string> = {
   pending: "待付款",
@@ -77,12 +78,14 @@ export function FormError({ error }: { error: string }) {
 export function CycleForm({
   account,
   cycle,
+  upgrade = false,
   catalog,
   done,
   close,
 }: {
   account?: Account;
   cycle?: Cycle;
+  upgrade?: boolean;
   catalog: Catalog;
   done: () => void;
   close: () => void;
@@ -98,13 +101,14 @@ export function CycleForm({
     account?.name ||
     cycle?.name ||
     "";
-  const initialCost = cycle ? costInput(cycle.cost_fen) : "";
-  const initialCreditor = cycle?.creditor_id || catalog.users[0]?.id || 0;
+  const initialCost = !upgrade && cycle ? costInput(cycle.cost_fen) : "";
+  const initialCreditor =
+    (!upgrade && cycle?.creditor_id) || catalog.users[0]?.id || 0;
   const initialStart = inputDate(
     cycle?.start || account?.cycle?.end || new Date().toISOString(),
   );
   const initialStartMode: StartMode = cycle?.start_mode || "exact";
-  const initialFree = !cycle && account?.kind === "free";
+  const initialFree = !upgrade && !cycle && account?.kind === "free";
   const [cost, setCost] = useState(initialCost);
   const [creditor, setCreditor] = useState(initialCreditor);
   const [start, setStart] = useState(initialStart);
@@ -112,22 +116,34 @@ export function CycleForm({
   const [free, setFree] = useState(initialFree);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const dirty =
-    cost !== initialCost ||
-    creditor !== initialCreditor ||
-    start !== initialStart ||
-    startMode !== initialStartMode ||
-    free !== initialFree;
+  const dirty = upgrade
+    ? cost !== "" || creditor !== initialCreditor
+    : cost !== initialCost ||
+      creditor !== initialCreditor ||
+      start !== initialStart ||
+      startMode !== initialStartMode ||
+      free !== initialFree;
 
   async function save(e: React.FormEvent) {
     e.preventDefault();
-    if (!free && !amountPattern.test(cost)) {
+    if ((upgrade || !free) && !amountPattern.test(cost)) {
       setError("金额最多保留两位小数");
       return;
     }
     setBusy(true);
     setError("");
     try {
+      if (upgrade) {
+        await api(`/accounts/${aid}/upgrade-paid`, "POST", {
+          name: name.trim(),
+          cost,
+          cost_kind: "exact",
+          creditor_id: creditor,
+          version: account?.profile_version,
+        });
+        done();
+        return;
+      }
       const body = {
         account_id: aid,
         name: name.trim(),
@@ -166,18 +182,17 @@ export function CycleForm({
   }
   return (
     <Modal
-      title={cycle ? "修改周期成本" : "配置账号"}
+      title={upgrade ? "升级付费" : cycle ? "修改周期成本" : "配置账号"}
       busy={busy}
       dirty={dirty}
       close={() => !busy && close()}
     >
       <form onSubmit={save} className="form">
-        <FormError error={error} />
         <label>
           账号
           <input value={name} readOnly />
         </label>
-        {!cycle && (
+        {!upgrade && !cycle && (
           <label className="checkline">
             <input
               type="checkbox"
@@ -187,7 +202,7 @@ export function CycleForm({
             免费资源
           </label>
         )}
-        {!free && (
+        {(upgrade || !free) && (
           <>
             <div className="form-columns">
               <label>
@@ -209,7 +224,8 @@ export function CycleForm({
                   value={creditor}
                   onChange={(e) => setCreditor(Number(e.target.value))}
                 >
-                  {cycle &&
+                  {!upgrade &&
+                    cycle &&
                     !catalog.users.some((u) => u.id === cycle.creditor_id) && (
                       <option value={cycle.creditor_id}>
                         {account?.creditor_name ||
@@ -226,170 +242,67 @@ export function CycleForm({
                 </Select>
               </label>
             </div>
-            {cycle?.cost_source === "upstream_bill" &&
-              cost !== costInput(cycle.cost_fen) && (
-                <p className="field-hint">
-                  修改金额将改用手动成本分摊，原账单保留。
-                </p>
-              )}
-            <label>
-              起点方式
-              <Select
-                value={startMode}
-                onChange={(e) =>
-                  setStartMode(e.target.value as typeof startMode)
-                }
-              >
-                <option value="exact">精确时间</option>
-                <option value="minute_estimate">按时间估算</option>
-                {cycle?.start_mode === "date_estimate" && (
-                  <option value="date_estimate">按日期估算</option>
+            {!upgrade && (
+              <>
+                <label>
+                  起点方式
+                  <Select
+                    value={startMode}
+                    onChange={(e) =>
+                      setStartMode(e.target.value as typeof startMode)
+                    }
+                  >
+                    <option value="exact">精确时间</option>
+                    <option value="minute_estimate">按时间估算</option>
+                    {cycle?.start_mode === "date_estimate" && (
+                      <option value="date_estimate">按日期估算</option>
+                    )}
+                    <option value="earliest_usage">从最早使用开始</option>
+                  </Select>
+                </label>
+                {startMode !== "earliest_usage" ? (
+                  <label>
+                    {startMode === "date_estimate"
+                      ? "周期日期（北京时间）"
+                      : "周期开始（北京时间）"}
+                    <input
+                      type={
+                        startMode === "date_estimate"
+                          ? "date"
+                          : "datetime-local"
+                      }
+                      step={startMode === "minute_estimate" ? 60 : 1}
+                      required
+                      value={
+                        startMode === "date_estimate"
+                          ? start.slice(0, 10)
+                          : startMode === "minute_estimate"
+                            ? start.slice(0, 16)
+                            : start
+                      }
+                      onChange={(e) =>
+                        setStart(
+                          startMode === "date_estimate"
+                            ? `${e.target.value}T00:00:00`
+                            : e.target.value,
+                        )
+                      }
+                    />
+                  </label>
+                ) : (
+                  <p className="field-hint">
+                    最早已采集使用：
+                    {date(
+                      catalog.accounts.find((a) => a.id === aid)
+                        ?.earliest_usage_at,
+                    )}
+                  </p>
                 )}
-                <option value="earliest_usage">从最早使用开始</option>
-              </Select>
-            </label>
-            {startMode !== "earliest_usage" ? (
-              <label>
-                {startMode === "date_estimate"
-                  ? "周期日期（北京时间）"
-                  : "周期开始（北京时间）"}
-                <input
-                  type={startMode === "date_estimate" ? "date" : "datetime-local"}
-                  step={startMode === "minute_estimate" ? 60 : 1}
-                  required
-                  value={
-                    startMode === "date_estimate"
-                      ? start.slice(0, 10)
-                      : startMode === "minute_estimate"
-                        ? start.slice(0, 16)
-                        : start
-                  }
-                  onChange={(e) =>
-                    setStart(
-                      startMode === "date_estimate"
-                        ? `${e.target.value}T00:00:00`
-                        : e.target.value,
-                    )
-                  }
-                />
-              </label>
-            ) : (
-              <p className="field-hint">
-                最早已采集使用：
-                {date(
-                  catalog.accounts.find((a) => a.id === aid)?.earliest_usage_at,
-                )}
-              </p>
-            )}
-            {startMode !== "earliest_usage" && (
-              <p className="field-hint">
-                可用记录起点：{date(catalog.coverage_from)}
-              </p>
+              </>
             )}
           </>
         )}
-        <footer>
-          <button
-            type="button"
-            className="button"
-            disabled={busy}
-            onClick={close}
-          >
-            取消
-          </button>
-          <button className="button primary" disabled={busy}>
-            {busy ? "保存中…" : "保存"}
-          </button>
-        </footer>
-      </form>
-    </Modal>
-  );
-}
-
-export function UpgradeForm({
-  account,
-  catalog,
-  done,
-  close,
-}: {
-  account: Account;
-  catalog: Catalog;
-  done: () => void;
-  close: () => void;
-}) {
-  const name =
-    catalog.accounts.find((a) => a.id === account.id)?.name || account.name;
-  const initialCreditor = catalog.users[0]?.id || 0;
-  const [cost, setCost] = useState("");
-  const [creditor, setCreditor] = useState(initialCreditor);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const dirty = cost !== "" || creditor !== initialCreditor;
-  async function save(e: React.FormEvent) {
-    e.preventDefault();
-    if (!amountPattern.test(cost)) {
-      setError("金额最多保留两位小数");
-      return;
-    }
-    setBusy(true);
-    setError("");
-    try {
-      await api(`/accounts/${account.id}/upgrade-paid`, "POST", {
-        name: name.trim(),
-        cost,
-        cost_kind: "exact",
-        creditor_id: creditor,
-        version: account.profile_version,
-      });
-      done();
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <Modal
-      title="升级付费"
-      busy={busy}
-      dirty={dirty}
-      close={() => !busy && close()}
-    >
-      <form onSubmit={save} className="form">
         <FormError error={error} />
-        <label>
-          账号
-          <input value={name} readOnly />
-        </label>
-        <div className="form-columns">
-          <label>
-            成本（元）
-            <input
-              required
-              inputMode="decimal"
-              placeholder="0.00"
-              value={cost}
-              onChange={(e) => setCost(e.target.value)}
-              onBlur={() =>
-                amountPattern.test(cost) && setCost(Number(cost).toFixed(2))
-              }
-            />
-          </label>
-          <label>
-            垫付人
-            <Select
-              value={creditor}
-              onChange={(e) => setCreditor(Number(e.target.value))}
-            >
-              {catalog.users.map((u) => (
-                <option key={u.id} value={u.id}>
-                  {u.name}
-                </option>
-              ))}
-            </Select>
-          </label>
-        </div>
-        <p className="field-hint">保存时开始计费，升级前用量不计入。</p>
         <footer>
           <button
             type="button"
@@ -401,9 +314,9 @@ export function UpgradeForm({
           </button>
           <button
             className="button primary"
-            disabled={busy || !account.profile_version}
+            disabled={busy || (upgrade && !account?.profile_version)}
           >
-            {busy ? "保存中…" : "升级付费"}
+            {busy ? "保存中…" : upgrade ? "升级付费" : "保存"}
           </button>
         </footer>
       </form>
@@ -416,7 +329,8 @@ function equalPercents(users: { id: number }[]): Record<number, string> {
     users.map((u, i) => [
       u.id,
       (
-        (Math.floor(10000 / users.length) + (i < 10000 % users.length ? 1 : 0)) /
+        (Math.floor(10000 / users.length) +
+          (i < 10000 % users.length ? 1 : 0)) /
         100
       ).toFixed(2),
     ]),
@@ -478,9 +392,7 @@ export function ExpenseForm({
   const selected = availableUsers.filter((u) =>
     Object.prototype.hasOwnProperty.call(members, u.id),
   );
-  const validRatios = selected.every((u) =>
-    percentPattern.test(members[u.id]),
-  );
+  const validRatios = selected.every((u) => percentPattern.test(members[u.id]));
   const totalBps = selected.reduce(
     (sum, u) => sum + Math.round(Number(members[u.id] || 0) * 100),
     0,
@@ -537,7 +449,6 @@ export function ExpenseForm({
       close={() => !busy && close()}
     >
       <form className="form" onSubmit={save}>
-        <FormError error={error} />
         <label>
           名称
           <input
@@ -701,6 +612,7 @@ export function ExpenseForm({
             合计 {total.toFixed(2)}%
           </p>
         )}
+        <FormError error={error} />
         <footer>
           <button
             type="button"
@@ -812,10 +724,14 @@ export function Allocation({
   );
 }
 
-export function AllocationRows({ allocations }: { allocations: Share[] }) {
+export function AllocationRows({ allocations }: { allocations?: Share[] }) {
+  const visible = (allocations || []).filter(
+    (a) => a.amount_fen !== 0 || Number(a.share) !== 0,
+  );
+  if (!visible.length) return null;
   return (
     <div className="allocation-list">
-      {allocations.map((a) => (
+      {visible.map((a) => (
         <div key={a.user_id}>
           <span>
             {a.user_name}
@@ -870,11 +786,11 @@ export function StartConfirmation({
       stateCallback.current?.({ busy: false, dirty: false });
     };
   }, []);
-  async function findCandidate() {
+  async function findCandidate(targetValue = value) {
     if (confirming) return;
     let afterIso: string;
     try {
-      afterIso = fromInput(value);
+      afterIso = fromInput(targetValue);
     } catch (e) {
       setError((e as Error).message);
       return;
@@ -898,12 +814,21 @@ export function StartConfirmation({
       if (token === requestSeq.current) setBusy(false);
     }
   }
+  useEffect(() => {
+    if (method !== "first_usage_after" || !value || confirming) return;
+    const timer = setTimeout(() => {
+      void findCandidate(value);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [method, value]);
   async function confirm() {
     if (confirming) return;
     let startIso: string;
     try {
       startIso =
-        method === "first_usage_after" ? candidate!.anchor : fromInput(value);
+        method === "first_usage_after" && candidate
+          ? candidate.anchor
+          : fromInput(value);
     } catch (e) {
       setError((e as Error).message);
       return;
@@ -915,13 +840,13 @@ export function StartConfirmation({
     try {
       await api(`/cycles/${calculation.cycle.id}/start-confirm`, "POST", {
         version:
-          method === "first_usage_after"
-            ? candidate!.version
+          method === "first_usage_after" && candidate
+            ? candidate.version
             : calculation.cycle.version,
         start: startIso,
         method,
-        ...(method === "first_usage_after"
-          ? { source_usage_id: candidate!.usage!.id }
+        ...(method === "first_usage_after" && candidate?.usage
+          ? { source_usage_id: candidate.usage.id }
           : {}),
       });
       if (mounted.current) await onConfirmed();
@@ -980,27 +905,33 @@ export function StartConfirmation({
             : "充值时间后没有已采集请求"}
         </p>
       )}
+      <FormError error={error} />
       <div className="start-actions">
         {method === "first_usage_after" && (
           <button
+            type="button"
             className="button"
             disabled={busy || !value}
-            onClick={findCandidate}
+            onClick={() => void findCandidate()}
           >
             查询首请求
           </button>
         )}
         <button
+          type="button"
           className="button primary"
           disabled={
-            busy || !value || (method === "first_usage_after" && !candidate?.usage)
+            busy ||
+            !value ||
+            (method === "first_usage_after" &&
+              candidate !== null &&
+              !candidate.usage)
           }
           onClick={confirm}
         >
           {busy ? "处理中…" : "确认起点"}
         </button>
       </div>
-      <FormError error={error} />
     </div>
   );
 }

@@ -240,6 +240,7 @@ describe("billing for an individual cycle", () => {
     const fetcher = vi.fn<typeof fetch>(async (input, init) => {
       const path = String(input);
       if (path.endsWith("/previews")) return response(settlementPreview(value, { can_settle: local }));
+      if (path.endsWith("/bill-previews")) return response(billPreview());
       if (path.endsWith("/cycles/7") && init?.method === "PATCH") {
         local = true;
         value = { ...value, cost_source: "manual", version: 4, bill_allocation_mode: "proportional" };
@@ -270,8 +271,10 @@ describe("billing for an individual cycle", () => {
     });
     expect(button("确认结算").disabled).toBe(false);
     expect(button("账单预览").disabled).toBe(true);
+    expect(dom.host!.querySelector(".bill-stats")).toBeNull();
     expect(dom.host!.querySelector('input[aria-label$="补计倍率"]')).toBeNull();
-    expect(fetcher.mock.calls.some(([input]) => String(input).endsWith("/bill-previews"))).toBe(false);
+    expect(fetcher.mock.calls.some(([input]) => String(input).endsWith("/bill-previews"))).toBe(true);
+    expect(fetcher.mock.calls.some(([input]) => String(input).endsWith("/bill-confirm"))).toBe(false);
     expect(fetcher.mock.calls.some(([input]) => String(input).endsWith("/settlements"))).toBe(false);
   });
 

@@ -1,5 +1,22 @@
-import React, { useEffect, useRef } from "react";
-import X from "lucide-react/icons/x";
+import React, { type SelectHTMLAttributes, useEffect, useRef } from "react";
+import { ChevronDown, X } from "./Icons";
+
+export function Select({
+  className,
+  children,
+  ...props
+}: SelectHTMLAttributes<HTMLSelectElement>) {
+  return (
+    <span
+      className={`select-control${className === "filter" ? " select-filter" : ""}`}
+    >
+      <select {...props} className={className}>
+        {children}
+      </select>
+      <ChevronDown className="select-arrow" size={15} />
+    </span>
+  );
+}
 
 export function Modal({
   title,
@@ -27,7 +44,7 @@ export function Modal({
   return (
     <dialog
       ref={ref}
-      className={"modal " + (wide ? "wide" : "")}
+      className={"modal" + (wide ? " wide" : "")}
       onCompositionStart={() => {
         composing.current = true;
       }}
@@ -75,7 +92,7 @@ export function Modal({
           <X size={19} />
         </button>
       </header>
-      {children}
+      <div className="modal-body">{children}</div>
     </dialog>
   );
 }

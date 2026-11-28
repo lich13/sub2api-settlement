@@ -147,7 +147,7 @@ pub fn source(clock: &str) -> Result<Value> {
     let ago = |days| time::format(clock - Days::days(days));
     let accounts = ACCOUNTS.iter().enumerate().map(|(index,name)| json!({"id":index+1,"name":name,"platform":if index%2==0{"openai"}else{"grok"},"status":"active","created_at":ago(30),"deleted":false})).collect::<Vec<_>>();
     let users = USERS.iter().enumerate().map(|(index,name)| json!({"id":index+1,"name":name,"role":if index==0{"admin"}else{"user"},"status":"active"})).collect::<Vec<_>>();
-    let usage = [(1,1,1,"0.000001",15),(2,1,1,"60",3),(3,1,2,"30",2),(4,1,3,"10",1),(5,2,1,"10",3),(6,2,2,"40",2),(7,2,3,"50",1)].into_iter().map(|(id,account,user,amount,days)| json!({"id":id,"account_id":account,"user_id":user,"amount":amount,"created_at":ago(days),"request_id":format!("qa-{id}"),"model":"qa-model","input_tokens":id*10,"output_tokens":id,"cache_read_tokens":0,"cache_creation_tokens":0})).collect::<Vec<_>>();
+    let usage = [(1,1,1,"0.000001",15),(2,1,1,"60",3),(3,1,2,"30",2),(4,1,3,"10",1),(5,2,1,"10",3),(6,2,2,"40",2),(7,2,3,"50",1),(8,4,3,"25",1)].into_iter().map(|(id,account,user,amount,days)| json!({"id":id,"account_id":account,"user_id":user,"amount":amount,"created_at":ago(days),"request_id":format!("qa-{id}"),"model":"qa-model","input_tokens":id*10,"output_tokens":id,"cache_read_tokens":0,"cache_creation_tokens":0})).collect::<Vec<_>>();
     Ok(json!({"accounts":accounts,"users":users,"usage":usage,"cleanups":[]}))
 }
 

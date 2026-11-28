@@ -124,7 +124,7 @@ it("omits mutation headers on GET, handles non-JSON responses safely, dispatches
   await expect(
     api("/cycles/9", "PATCH", { cost: "88.00" }),
   ).rejects.toMatchObject({
-    message: "输入格式不正确，请检查金额和时间",
+    message: "服务暂时不可用，请稍后重试",
     status: 502,
   });
   const keyBeforeReset = fetcher.mock.calls[1][1].headers["Idempotency-Key"];

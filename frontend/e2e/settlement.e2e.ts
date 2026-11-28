@@ -78,7 +78,7 @@ test("admin can reach settlement controls at desktop and narrow widths in both t
     const grokRow = page.locator(".accounts-table tbody tr").filter({ hasText: "Grok Super" });
     const confirmBox = await grokRow.getByRole("button", { name: "确认起点", exact: true }).boundingBox();
     const editBox = await grokRow.getByRole("button", { name: "修改成本" }).boundingBox();
-    const renewBox = await grokRow.getByRole("button", { name: "结算并续费", exact: true }).boundingBox();
+    const renewBox = await grokRow.getByRole("button", { name: "结算", exact: true }).boundingBox();
     const detailBox = await grokRow.getByRole("button", { name: /周期明细/ }).boundingBox();
     const rowActionsBox = await grokRow.locator(".action-cell .row-actions").boundingBox();
     expect(confirmBox).not.toBeNull();
@@ -191,10 +191,10 @@ test("failed account deletion can be retried successfully from the management vi
 
   const accountRow = page.locator(".accounts-table tbody tr").filter({ hasText: "OpenAI Plus" });
   await accountRow.getByRole("button", { name: "结算", exact: true }).click();
-  let dialog = page.getByRole("dialog");
+  const dialog = page.getByRole("dialog");
   await expect(dialog.getByRole("heading", { name: /结算预览/ })).toBeVisible();
   await dialog.getByLabel("出单后删除账号").check();
-  await expect(dialog.locator(".deletion-targets")).toContainText("OpenAI Plus");
+  await expect(dialog.locator(".deletion-targets")).toHaveCount(0);
   await expect(dialog.getByLabel(/确认删除以上/)).toHaveCount(0);
   await dialog.getByRole("button", { name: "确认结算", exact: true }).click();
   await expect(dialog).toHaveCount(0);
@@ -205,10 +205,7 @@ test("failed account deletion can be retried successfully from the management vi
   await expect(deletionRow).toContainText("删除未完成", { timeout: 45_000 });
   await deletionRow.getByRole("button", { name: "重试删除", exact: true }).click();
 
-  dialog = page.getByRole("dialog");
-  await expect(dialog).toContainText(/重试删除以下/);
-  await dialog.getByRole("button", { name: "确认", exact: true }).click();
-  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page.getByText("暂无待处理删除", { exact: true })).toBeVisible({ timeout: 45_000 });
 });
 
@@ -254,4 +251,63 @@ test("admin creates and reconfigures an account group without retired first-peri
   await dialog.getByRole("button", { name: "保存", exact: true }).click();
   await expect(dialog).toHaveCount(0);
   await expect(group).toContainText("¥24.00");
+});
+
+test("admin settles an account group directly from local consumption, auto-archives on group delete, and restores via group void", async ({ page, demo }) => {
+  await loginAsAdmin(page, demo);
+
+  const groupName = "E2E_本地消费直出与归档恢复组";
+  await page.getByRole("button", { name: "新建账号组", exact: true }).click();
+  let dialog = page.getByRole("dialog");
+  const startInput = dialog.getByLabel("共同起点（北京时间）");
+  const nowLocal = await startInput.inputValue();
+  const startMs = Date.parse(`${nowLocal.length === 16 ? `${nowLocal}:00` : nowLocal}+08:00`) - 5 * 24 * 3600 * 1000;
+  const startIso = new Date(startMs + 8 * 3600 * 1000).toISOString().slice(0, 19);
+  await dialog.getByLabel("账号组名称").fill(groupName);
+  await dialog.getByLabel("本期准确总成本（元）").fill("20.00");
+  await startInput.fill(startIso);
+  await dialog.getByRole("button", { name: "全选", exact: true }).click();
+  await dialog.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+
+  const group = page.locator(".vendor-group").filter({ hasText: groupName });
+  await expect(group).toContainText("进行中");
+  await group.locator("summary").click();
+  await group.getByRole("button", { name: "整组结算", exact: true }).click();
+
+  dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("heading", { name: /结算预览/ })).toBeVisible();
+  await expect(dialog.locator("details.vendor-bill")).not.toHaveAttribute("open", "");
+  const settleGroup = dialog.getByRole("button", { name: "确认结算", exact: true });
+  await expect(settleGroup).toBeEnabled();
+  await expect(dialog.locator(".allocation-list")).toContainText("时雨");
+  await expect(dialog.locator(".allocation-list")).not.toContainText("林予");
+  await expect(dialog.locator(".allocation-list")).not.toContainText("小舟");
+
+  const groupRenew = dialog.getByLabel("结算后整组续费");
+  const groupDelete = dialog.getByLabel("出单后删除整组账号");
+  await groupRenew.check();
+  await expect(groupRenew).toBeChecked();
+  await groupDelete.check();
+  await expect(groupDelete).toBeChecked();
+  await expect(groupRenew).not.toBeChecked();
+
+  await settleGroup.click();
+  await expect(dialog).toHaveCount(0);
+  await expect(group).toHaveCount(0);
+
+  // Wait for the demo deletion worker to finish its attempt, then recover the archived group via 整组作废.
+  await page.getByRole("navigation", { name: "结算导航" }).getByRole("button", { name: "管理" }).click();
+  await page.getByRole("button", { name: "账号删除", exact: true }).click();
+  await expect(page.locator(".deletion-row").filter({ hasText: "待配置账号" })).toContainText("删除未完成", { timeout: 45_000 });
+  await page.getByRole("button", { name: "周期", exact: true }).click();
+  const settledGroupRow = page.locator(".history-table tbody tr").filter({ hasText: groupName }).first();
+  await expect(settledGroupRow).toContainText("已结算");
+  await settledGroupRow.getByRole("button", { name: "整组作废", exact: true }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "确认", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+
+  await page.getByRole("navigation", { name: "结算导航" }).getByRole("button", { name: "账号成本" }).click();
+  await expect(page.locator(".vendor-group").filter({ hasText: groupName })).toContainText("进行中");
 });

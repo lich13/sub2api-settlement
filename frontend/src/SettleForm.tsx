@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import ChevronDown from "lucide-react/icons/chevron-down";
+import { ChevronDown } from "./Icons";
 import {
   api,
   exportUnmatchedCsv,
@@ -15,7 +15,6 @@ import {
 import type {
   Catalog,
   Cycle,
-  Preview,
   Calculation,
   BillPreview,
   BillMode,
@@ -24,15 +23,13 @@ import type {
 } from "./types";
 import { useAutoPreview } from "./useAutoPreview";
 import { VendorBillPanel } from "./Vendors";
-import { Select } from "./Select";
-import { Modal } from "./Modal";
+import { Modal, Select } from "./Modal";
 import {
   Allocation,
   AllocationRows,
   FormError,
   StartConfirmation,
 } from "./Forms";
-import { DeletionScope, type DeletionScopeValue } from "./DeletionScope";
 
 function BillAllocation({
   cycle,
@@ -73,6 +70,7 @@ function BillImportPanel({
   const [csv, setCsv] = useState("");
   const [fileName, setFileName] = useState("");
   const [preview, setPreview] = useState<BillPreview | null>(null);
+  const [previewedKey, setPreviewedKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const effectiveCycle =
@@ -96,6 +94,7 @@ function BillImportPanel({
     if (confirming.current) return;
     ++requestVersion.current;
     setPreview(null);
+    setPreviewedKey("");
     setBusy(false);
   }
   const requestVersion = useRef(0);
@@ -137,6 +136,7 @@ function BillImportPanel({
     setBusy(false);
     setError("");
   }, [end, effectiveCycle.id, effectiveCycle.version]);
+
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -146,7 +146,11 @@ function BillImportPanel({
     };
   }, []);
 
-  async function inspect(useExisting = false, selectedMode = mode) {
+  async function inspect(
+    useExisting = false,
+    selectedMode = mode,
+    override?: { csv: string; fileName: string },
+  ) {
     if (confirming.current) return;
     if (!startConfirmed) {
       setError("请先确认周期起点后再匹配账单");
@@ -156,10 +160,21 @@ function BillImportPanel({
       setError("请填写有效的结束时间");
       return;
     }
-    if (!useExisting && !csv.trim()) {
+    const nextCsv = override ? override.csv : csv;
+    const nextFileName = override ? override.fileName : fileName;
+    if (!useExisting && !nextCsv.trim()) {
       setError("请选择 CSV 文件");
       return;
     }
+    const requestKey = JSON.stringify([
+      effectiveCycle.version,
+      end,
+      useExisting,
+      selectedMode,
+      nextFileName,
+      nextCsv,
+    ]);
+    if (preview && previewedKey === requestKey) return;
     setBusy(true);
     setError("");
     const token = ++requestVersion.current;
@@ -173,11 +188,12 @@ function BillImportPanel({
           allocation_mode: selectedMode,
           ...(useExisting
             ? { import_id: effectiveCycle.bill_import_id }
-            : { csv, file_name: fileName || "usage.csv" }),
+            : { csv: nextCsv, file_name: nextFileName || "usage.csv" }),
         },
       );
       if (token !== requestVersion.current) return;
       setPreview(result);
+      setPreviewedKey(requestKey);
     } catch (e) {
       if (token !== requestVersion.current) return;
       setError((e as Error).message);
@@ -186,6 +202,7 @@ function BillImportPanel({
       if (token === requestVersion.current) setBusy(false);
     }
   }
+
   async function confirm() {
     if (!preview || !preview.can_confirm || confirming.current) return;
     ++requestVersion.current;
@@ -211,6 +228,7 @@ function BillImportPanel({
       if (mounted.current) setBusy(false);
     }
   }
+
   async function useLocalConsumption() {
     if (confirming.current) return;
     invalidate();
@@ -256,6 +274,7 @@ function BillImportPanel({
       if (mounted.current) setBusy(false);
     }
   }
+
   return (
     <details
       className="bill-import"
@@ -274,10 +293,6 @@ function BillImportPanel({
         </div>
         <ChevronDown size={16} />
       </summary>
-      <p className="field-hint">
-        本期总成本 {money(effectiveCycle.cost_fen)}
-        ，可直接按本地原始消费占比分摊，无需上传账单或填写倍率。
-      </p>
       <button
         type="button"
         className="button"
@@ -292,11 +307,6 @@ function BillImportPanel({
       >
         按本地消费比例分摊
       </button>
-      {!startConfirmed && (
-        <p className="field-hint warning-text">
-          请先确认周期起点后再匹配账单
-        </p>
-      )}
       <label>
         分摊方式
         <Select
@@ -304,8 +314,7 @@ function BillImportPanel({
           disabled={busy}
           onChange={(e) => {
             const next = e.target.value as BillMode;
-            const hasSource =
-              !!csv.trim() || !!effectiveCycle.bill_import_id;
+            const hasSource = !!csv.trim() || !!effectiveCycle.bill_import_id;
             setMode(next);
             invalidate();
             if (hasSource) void inspect(!csv.trim(), next);
@@ -336,6 +345,12 @@ function BillImportPanel({
             } else if (result.status === "ok") {
               setFileName(result.name);
               setCsv(result.content);
+              if (startConfirmed && end) {
+                void inspect(false, mode, {
+                  csv: result.content,
+                  fileName: result.name,
+                });
+              }
             }
           }}
         />
@@ -345,7 +360,7 @@ function BillImportPanel({
           type="button"
           className="button"
           disabled={busy || !startConfirmed || !csv.trim() || !end}
-          onClick={() => inspect()}
+          onClick={() => void inspect()}
         >
           {busy && !preview ? "匹配中…" : "账单预览"}
         </button>
@@ -354,7 +369,7 @@ function BillImportPanel({
             type="button"
             className="button"
             disabled={busy || !startConfirmed}
-            onClick={() => inspect(true)}
+            onClick={() => void inspect(true)}
           >
             沿用已导入账单
           </button>
@@ -452,6 +467,22 @@ function BillImportPanel({
   );
 }
 
+type SettlementPayload = {
+  preview_id: string;
+  renewals: {
+    cycle_id: number;
+    cost: string;
+    creditor_id: number;
+  }[];
+  delete_cycle_ids?: number[];
+  vendor_renewals?: {
+    period_id: number;
+    version: number;
+    cost: string;
+    creditor_id: number;
+  }[];
+};
+
 export function SettleForm({
   ids,
   expenseIds = [],
@@ -491,7 +522,6 @@ export function SettleForm({
     return inputDate();
   });
   const [touched, setTouched] = useState(false);
-  const [displayPreview, setDisplayPreview] = useState<Preview | null>(null);
   const [renew, setRenew] = useState<
     Record<number, { cost: string; creditor_id: number }>
   >({});
@@ -502,13 +532,30 @@ export function SettleForm({
   const [deleteIds, setDeleteIds] = useState<number[]>([]);
   const [billDrafts, setBillDrafts] = useState<Record<string, boolean>>({});
   const hasBillDraft = Object.values(billDrafts).some(Boolean);
-  const [deleteScopes, setDeleteScopes] = useState<
-    Record<number, DeletionScopeValue | null>
-  >({});
+  const [pendingPayload, setPendingPayload] =
+    useState<SettlementPayload | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+
+  function markEdited() {
+    setTouched(true);
+    setPendingPayload(null);
+    setError("");
+  }
+
+  const scopedVendorRevision = useMemo(
+    () =>
+      JSON.stringify(
+        vendorPeriods
+          .filter((p) => p.members?.some((m) => idSet.has(m.id)))
+          .map((p) => [p.id, p.version]),
+      ),
+    [vendorPeriods, idSet],
+  );
+
   const {
     preview,
+    lastPreview: displayPreview,
     loading,
     error: previewError,
     refresh: inspect,
@@ -520,9 +567,8 @@ export function SettleForm({
     revision:
       JSON.stringify(cycles.map((c) => [c.id, c.version])) +
       expenseRevision +
-      JSON.stringify(vendorPeriods.map((p) => [p.id, p.version])),
+      scopedVendorRevision,
     onResult(next) {
-      setDisplayPreview(next);
       if (renewByDefault && !renewalDefaultsSet.current) {
         setRenew(
           Object.fromEntries(
@@ -556,22 +602,7 @@ export function SettleForm({
       }
     },
   });
-  const pendingSubmission = useRef<{
-    preview_id: string;
-    renewals: {
-      cycle_id: number;
-      cost: string;
-      creditor_id: number;
-    }[];
-    delete_cycle_ids?: number[];
-    delete_scopes?: Record<string, string>;
-    vendor_renewals?: {
-      period_id: number;
-      version: number;
-      cost: string;
-      creditor_id: number;
-    }[];
-  } | null>(null);
+
   let cutoff = "";
   try {
     if (end) cutoff = fromInput(end);
@@ -587,8 +618,9 @@ export function SettleForm({
   for (const cycle of cycles) cycleMap.set(cycle.id, cycle);
   for (const calculation of displayPreview?.cycles || []) {
     const current = cycleMap.get(calculation.cycle.id);
-    if (!current || current.version <= calculation.cycle.version)
+    if (!current || current.version <= calculation.cycle.version) {
       cycleMap.set(calculation.cycle.id, calculation.cycle);
+    }
   }
   for (const [id, cycle] of cycleMap) {
     const name = catalogNameById.get(cycle.account_id);
@@ -612,13 +644,15 @@ export function SettleForm({
       .filter((p) => p.members?.some((c) => idSet.has(c.id)))
       .map((p) => [p.id, p]),
   );
-  for (const c of displayPreview?.cycles || [])
+  for (const c of displayPreview?.cycles || []) {
     if (
       c.vendor_period &&
       (!groupMap.has(c.vendor_period.id) ||
         groupMap.get(c.vendor_period.id)!.version <= c.vendor_period.version)
-    )
+    ) {
       groupMap.set(c.vendor_period.id, c.vendor_period);
+    }
+  }
   const groups = [...groupMap.values()];
   const calculations = new Map(
     (preview?.cycles || []).map((calculation) => [
@@ -632,21 +666,15 @@ export function SettleForm({
       !c.start_confirmed &&
       (c.start_mode === "date_estimate" || c.start_mode === "minute_estimate"),
   );
+
   async function settle() {
     if (hasBillDraft) {
       setError("请先预览并确认已修改的计费依据");
       return;
     }
+    if ((!preview || loading) && !pendingPayload) return;
     if (
-      !pendingSubmission.current &&
-      deleteIds.some((id) => !deleteScopes[id])
-    ) {
-      setError("请先核验删除范围");
-      return;
-    }
-    if ((!preview || loading) && !pendingSubmission.current) return;
-    if (
-      !pendingSubmission.current &&
+      !pendingPayload &&
       preview &&
       preview.cycles.some((c) => c.can_settle === false)
     ) {
@@ -654,7 +682,7 @@ export function SettleForm({
       return;
     }
     if (
-      !pendingSubmission.current &&
+      !pendingPayload &&
       preview &&
       Date.parse(preview.expires_at) <= Date.now()
     ) {
@@ -662,7 +690,7 @@ export function SettleForm({
       return;
     }
     if (
-      !pendingSubmission.current &&
+      !pendingPayload &&
       [...Object.values(renew), ...Object.values(vendorRenew)].some(
         (x) => !amountPattern.test(x.cost),
       )
@@ -671,7 +699,7 @@ export function SettleForm({
       return;
     }
     if (
-      !pendingSubmission.current &&
+      !pendingPayload &&
       groups.some(
         (g) =>
           vendorRenew[g.id] &&
@@ -686,7 +714,7 @@ export function SettleForm({
     setBusy(true);
     setError("");
     try {
-      const payload = pendingSubmission.current || {
+      const payload: SettlementPayload = pendingPayload || {
         preview_id: preview!.id,
         renewals: Object.entries(renew)
           .filter(([id]) => !cycleMap.get(Number(id))?.vendor_period_id)
@@ -706,22 +734,15 @@ export function SettleForm({
                 })),
             }
           : {}),
-        ...(deleteIds.length
-          ? {
-              delete_cycle_ids: deleteIds,
-              delete_scopes: Object.fromEntries(
-                deleteIds.map((id) => [id, deleteScopes[id]!.digest]),
-              ),
-            }
-          : {}),
+        ...(deleteIds.length ? { delete_cycle_ids: deleteIds } : {}),
       };
-      pendingSubmission.current = payload;
+      setPendingPayload(payload);
       const result = await api<{ deletions?: DeletionJob[] }>(
         "/settlements",
         "POST",
         payload,
       );
-      pendingSubmission.current = null;
+      setPendingPayload(null);
       done(
         result.deletions?.some((j) =>
           ["failed", "verify", "cancelled"].includes(j.status),
@@ -735,27 +756,35 @@ export function SettleForm({
       );
     } catch (e) {
       setError((e as Error).message);
-      if (e instanceof ApiError && e.status < 500)
-        pendingSubmission.current = null;
+      if (e instanceof ApiError && e.status < 500) {
+        setPendingPayload(null);
+      }
     } finally {
       setBusy(false);
     }
   }
+
   return (
     <Modal
       title={`结算预览 · ${ids.length + expenseIds.length} 项`}
       wide
       busy={busy}
-      dirty={touched || hasBillDraft || !!pendingSubmission.current}
+      dirty={touched || hasBillDraft}
       close={() => !busy && close()}
     >
       <div className="form">
-        <FormError error={error} />
-        <FormError error={previewError} />
         {previewError && (
-          <button className="button" disabled={busy} onClick={() => inspect()}>
-            重试
-          </button>
+          <div className="start-actions">
+            <FormError error={previewError} />
+            <button
+              type="button"
+              className="button"
+              disabled={busy}
+              onClick={() => void inspect()}
+            >
+              重试
+            </button>
+          </div>
         )}
         {loading && (
           <p className="preview-progress" role="status">
@@ -770,19 +799,16 @@ export function SettleForm({
                 type="datetime-local"
                 step="1"
                 value={end}
-                disabled={busy || !!pendingSubmission.current}
+                disabled={busy}
                 onChange={(e) => {
-                  setTouched(true);
+                  markEdited();
                   setEnd(e.target.value);
                 }}
               />
             </label>
           </div>
         )}
-        <fieldset
-          className="settlement-fields"
-          disabled={busy || !!pendingSubmission.current}
-        >
+        <fieldset className="settlement-fields" disabled={busy}>
           {unconfirmedStarts.map((c) => (
             <div key={`start-${c.cycle.id}`}>
               <strong>
@@ -796,97 +822,153 @@ export function SettleForm({
           ))}
           {groups.map((g) => {
             const groupCycles = cyclesByVendorPeriod.get(g.id) || [];
+            const liveCycles = groupCycles.filter((c) => !c.account_deleted);
+            const allGroupDeleted =
+              liveCycles.length > 0 &&
+              liveCycles.every((c) => deleteIdSet.has(c.id));
             return (
-            <div key={g.id}>
-              <VendorBillPanel
-                onDraftChange={(dirty) =>
-                  setBillDrafts((prev) => ({ ...prev, [`group-${g.id}`]: dirty }))
-                }
-                period={g}
-                cycles={groupCycles}
-                end={groupCycles.find((c) => c.end)?.end || cutoff}
-                onConfirmed={() => inspect()}
-              />
-              <label className="checkline renewal">
-                <input
-                  type="checkbox"
-                  checked={!!vendorRenew[g.id]}
-                  onChange={(e) => {
-                    setTouched(true);
-                    setVendorRenew((prev) => {
-                      const next = { ...prev };
-                      if (e.target.checked)
-                        next[g.id] = {
-                          cost: costInput(g.cost_fen),
-                          creditor_id: g.creditor_id,
-                        };
-                      else delete next[g.id];
-                      return next;
-                    });
-                  }}
+              <div key={g.id}>
+                <VendorBillPanel
+                  onDraftChange={(dirty) =>
+                    setBillDrafts((prev) => ({
+                      ...prev,
+                      [`group-${g.id}`]: dirty,
+                    }))
+                  }
+                  period={g}
+                  cycles={groupCycles}
+                  end={groupCycles.find((c) => c.end)?.end || cutoff}
+                  onConfirmed={() => inspect()}
                 />
-                结算后整组续费
-              </label>
-              {vendorRenew[g.id] && (
-                <div className="form-columns vendor-renewal">
-                  <label>
-                    下期组成本（元）
+                <div className="group-post-actions">
+                  <label className="checkline renewal">
                     <input
-                      inputMode="decimal"
-                      placeholder="0.00"
-                      value={vendorRenew[g.id]?.cost ?? costInput(g.cost_fen)}
+                      type="checkbox"
+                      checked={!!vendorRenew[g.id]}
                       onChange={(e) => {
-                        setTouched(true);
-                        setVendorRenew((prev) => ({
-                          ...prev,
-                          [g.id]: {
-                            creditor_id:
-                              prev[g.id]?.creditor_id ?? g.creditor_id,
-                            cost: e.target.value,
-                          },
-                        }));
+                        markEdited();
+                        if (e.target.checked) {
+                          setVendorRenew((prev) => ({
+                            ...prev,
+                            [g.id]: {
+                              cost: costInput(g.cost_fen),
+                              creditor_id: g.creditor_id,
+                            },
+                          }));
+                          if (allGroupDeleted) {
+                            const groupIdSet = new Set(
+                              liveCycles.map((c) => c.id),
+                            );
+                            setDeleteIds((prev) =>
+                              prev.filter((id) => !groupIdSet.has(id)),
+                            );
+                          }
+                        } else {
+                          setVendorRenew((prev) => {
+                            const next = { ...prev };
+                            delete next[g.id];
+                            return next;
+                          });
+                        }
                       }}
-                      onBlur={() => {
-                        const raw =
-                          vendorRenew[g.id]?.cost ?? costInput(g.cost_fen);
-                        if (amountPattern.test(raw)) {
+                    />
+                    结算后整组续费
+                  </label>
+                  {liveCycles.length > 0 ? (
+                    <label className="checkline deletion-option">
+                      <input
+                        type="checkbox"
+                        checked={allGroupDeleted}
+                        onChange={(e) => {
+                          markEdited();
+                          const liveIds = liveCycles.map((c) => c.id);
+                          const groupAllSet = new Set(
+                            groupCycles.map((c) => c.id),
+                          );
+                          if (e.target.checked) {
+                            setDeleteIds((prev) => [
+                              ...new Set([...prev, ...liveIds]),
+                            ]);
+                            setVendorRenew((prev) => {
+                              const next = { ...prev };
+                              delete next[g.id];
+                              return next;
+                            });
+                          } else {
+                            setDeleteIds((prev) =>
+                              prev.filter((id) => !groupAllSet.has(id)),
+                            );
+                          }
+                        }}
+                      />
+                      出单后删除整组账号
+                    </label>
+                  ) : (
+                    <span className="muted deletion-status">
+                      组内账号主站均已删除
+                    </span>
+                  )}
+                </div>
+                {vendorRenew[g.id] && (
+                  <div className="form-columns vendor-renewal">
+                    <label>
+                      下期组成本（元）
+                      <input
+                        inputMode="decimal"
+                        placeholder="0.00"
+                        value={vendorRenew[g.id]?.cost ?? costInput(g.cost_fen)}
+                        onChange={(e) => {
+                          markEdited();
                           setVendorRenew((prev) => ({
                             ...prev,
                             [g.id]: {
                               creditor_id:
                                 prev[g.id]?.creditor_id ?? g.creditor_id,
-                              cost: Number(raw).toFixed(2),
+                              cost: e.target.value,
                             },
                           }));
-                        }
-                      }}
-                    />
-                  </label>
-                  <label>
-                    下期统一垫付人
-                    <Select
-                      value={vendorRenew[g.id]?.creditor_id ?? g.creditor_id}
-                      onChange={(e) => {
-                        setTouched(true);
-                        setVendorRenew((prev) => ({
-                          ...prev,
-                          [g.id]: {
-                            cost: prev[g.id]?.cost ?? costInput(g.cost_fen),
-                            creditor_id: Number(e.target.value),
-                          },
-                        }));
-                      }}
-                    >
-                      {catalog.users.map((u) => (
-                        <option key={u.id} value={u.id}>
-                          {u.name}
-                        </option>
-                      ))}
-                    </Select>
-                  </label>
-                </div>
-              )}
-            </div>
+                        }}
+                        onBlur={() => {
+                          const raw =
+                            vendorRenew[g.id]?.cost ?? costInput(g.cost_fen);
+                          if (amountPattern.test(raw)) {
+                            setVendorRenew((prev) => ({
+                              ...prev,
+                              [g.id]: {
+                                creditor_id:
+                                  prev[g.id]?.creditor_id ?? g.creditor_id,
+                                cost: Number(raw).toFixed(2),
+                              },
+                            }));
+                          }
+                        }}
+                      />
+                    </label>
+                    <label>
+                      下期统一垫付人
+                      <Select
+                        value={vendorRenew[g.id]?.creditor_id ?? g.creditor_id}
+                        onChange={(e) => {
+                          markEdited();
+                          setVendorRenew((prev) => ({
+                            ...prev,
+                            [g.id]: {
+                              cost: prev[g.id]?.cost ?? costInput(g.cost_fen),
+                              creditor_id: Number(e.target.value),
+                            },
+                          }));
+                        }}
+                      >
+                        {catalog.users.map((u) => (
+                          <option key={u.id} value={u.id}>
+                            {u.name}
+                          </option>
+                        ))}
+                      </Select>
+                    </label>
+                  </div>
+                )}
+              </div>
             );
           })}
           {!!billCycles.length && (
@@ -908,163 +990,199 @@ export function SettleForm({
               ))}
             </div>
           )}
-          {displayPreview?.cycles.map((c) => (
-            <div key={c.cycle.id}>
-              <Allocation
-                value={{
-                  ...c,
-                  cycle: {
-                    ...c.cycle,
-                    name: cycleMap.get(c.cycle.id)?.name || c.cycle.name,
-                  },
-                }}
-              />
-              {c.start_warning && c.start_warning !== "周期起点未确认" && (
-                <FormError error={c.start_warning} />
-              )}
-              {c.cost_warning && <FormError error={c.cost_warning} />}
-              {!c.cycle.vendor_period_id && (
-                <label className="checkline renewal">
-                  <input
-                    type="checkbox"
-                    checked={!!renew[c.cycle.id]}
-                    disabled={
-                      deleteIdSet.has(c.cycle.id) || !!c.cycle.account_deleted
-                    }
-                    onChange={(e) => {
-                      setTouched(true);
-                      setRenew((prev) => {
-                        const next = { ...prev };
-                        if (e.target.checked)
-                          next[c.cycle.id] = {
-                            cost: costInput(c.cycle.cost_fen),
-                            creditor_id: c.cycle.creditor_id,
-                          };
-                        else delete next[c.cycle.id];
-                        return next;
-                      });
-                    }}
-                  />
-                  结算后续期
-                </label>
-              )}
-              <label className="checkline deletion-option">
-                <input
-                  type="checkbox"
-                  checked={deleteIdSet.has(c.cycle.id)}
-                  disabled={!!renew[c.cycle.id] || !!c.cycle.account_deleted}
-                  onChange={(e) => {
-                    setTouched(true);
-                    setDeleteIds((prev) =>
-                      e.target.checked
-                        ? [...prev, c.cycle.id]
-                        : prev.filter((id) => id !== c.cycle.id),
-                    );
+          {displayPreview?.cycles.map((c) => {
+            const isDeleted = Boolean(c.cycle.account_deleted);
+            return (
+              <div key={c.cycle.id}>
+                <Allocation
+                  value={{
+                    ...c,
+                    cycle: {
+                      ...c.cycle,
+                      name: cycleMap.get(c.cycle.id)?.name || c.cycle.name,
+                    },
                   }}
                 />
-                出单后删除账号
-              </label>
-              {deleteIdSet.has(c.cycle.id) && (
-                <DeletionScope
-                  accountId={c.cycle.account_id}
-                  onConfirmed={(value) =>
-                    setDeleteScopes((prev) => ({
-                      ...prev,
-                      [c.cycle.id]: value,
-                    }))
-                  }
-                />
-              )}
-              {renew[c.cycle.id] && !c.cycle.vendor_period_id && (
-                <div className="form-columns">
-                  <label>
-                    新周期成本（元）
-                    <input
-                      inputMode="decimal"
-                      placeholder="0.00"
-                      value={renew[c.cycle.id].cost}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setTouched(true);
-                        setRenew((prev) => ({
-                          ...prev,
-                          [c.cycle.id]: {
-                            ...prev[c.cycle.id],
-                            cost: val,
-                          },
-                        }));
-                      }}
-                      onBlur={() => {
-                        const raw = renew[c.cycle.id]?.cost;
-                        if (raw && amountPattern.test(raw)) {
+                {c.start_warning && c.start_warning !== "周期起点未确认" && (
+                  <FormError error={c.start_warning} />
+                )}
+                {c.cost_warning && <FormError error={c.cost_warning} />}
+                {isDeleted ? (
+                  <p className="muted deletion-status">主站已删除</p>
+                ) : (
+                  <div className="cycle-post-actions">
+                    {!c.cycle.vendor_period_id && (
+                      <label className="checkline renewal">
+                        <input
+                          type="checkbox"
+                          checked={!!renew[c.cycle.id]}
+                          onChange={(e) => {
+                            markEdited();
+                            if (e.target.checked) {
+                              setRenew((prev) => ({
+                                ...prev,
+                                [c.cycle.id]: {
+                                  cost: costInput(c.cycle.cost_fen),
+                                  creditor_id: c.cycle.creditor_id,
+                                },
+                              }));
+                              setDeleteIds((prev) =>
+                                prev.filter((id) => id !== c.cycle.id),
+                              );
+                            } else {
+                              setRenew((prev) => {
+                                const next = { ...prev };
+                                delete next[c.cycle.id];
+                                return next;
+                              });
+                            }
+                          }}
+                        />
+                        结算后续期
+                      </label>
+                    )}
+                    <label className="checkline deletion-option">
+                      <input
+                        type="checkbox"
+                        checked={deleteIdSet.has(c.cycle.id)}
+                        onChange={(e) => {
+                          markEdited();
+                          if (e.target.checked) {
+                            setDeleteIds((prev) => [
+                              ...new Set([...prev, c.cycle.id]),
+                            ]);
+                            if (!c.cycle.vendor_period_id) {
+                              setRenew((prev) => {
+                                const next = { ...prev };
+                                delete next[c.cycle.id];
+                                return next;
+                              });
+                            } else {
+                              const pid = c.cycle.vendor_period_id;
+                              const peers = (
+                                cyclesByVendorPeriod.get(pid) || []
+                              ).filter((m) => !m.account_deleted);
+                              const nextDeleted = new Set([
+                                ...deleteIds,
+                                c.cycle.id,
+                              ]);
+                              if (
+                                peers.length > 0 &&
+                                peers.every((m) => nextDeleted.has(m.id))
+                              ) {
+                                setVendorRenew((prev) => {
+                                  const next = { ...prev };
+                                  delete next[pid];
+                                  return next;
+                                });
+                              }
+                            }
+                          } else {
+                            setDeleteIds((prev) =>
+                              prev.filter((id) => id !== c.cycle.id),
+                            );
+                          }
+                        }}
+                      />
+                      出单后删除账号
+                    </label>
+                  </div>
+                )}
+                {renew[c.cycle.id] && !c.cycle.vendor_period_id && (
+                  <div className="form-columns">
+                    <label>
+                      新周期成本（元）
+                      <input
+                        inputMode="decimal"
+                        placeholder="0.00"
+                        value={renew[c.cycle.id].cost}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          markEdited();
                           setRenew((prev) => ({
                             ...prev,
                             [c.cycle.id]: {
                               ...prev[c.cycle.id],
-                              cost: Number(raw).toFixed(2),
+                              cost: val,
                             },
                           }));
-                        }
-                      }}
-                    />
-                  </label>
-                  <label>
-                    垫付人
-                    <Select
-                      value={renew[c.cycle.id].creditor_id}
-                      onChange={(e) => {
-                        const cid = Number(e.target.value);
-                        setTouched(true);
-                        setRenew((prev) => ({
-                          ...prev,
-                          [c.cycle.id]: {
-                            ...prev[c.cycle.id],
-                            creditor_id: cid,
-                          },
-                        }));
-                      }}
-                    >
-                      {catalog.users.map((u) => (
-                        <option key={u.id} value={u.id}>
-                          {u.name}
-                        </option>
-                      ))}
-                    </Select>
-                  </label>
-                </div>
-              )}
-            </div>
-          ))}
+                        }}
+                        onBlur={() => {
+                          const raw = renew[c.cycle.id]?.cost;
+                          if (raw && amountPattern.test(raw)) {
+                            setRenew((prev) => ({
+                              ...prev,
+                              [c.cycle.id]: {
+                                ...prev[c.cycle.id],
+                                cost: Number(raw).toFixed(2),
+                              },
+                            }));
+                          }
+                        }}
+                      />
+                    </label>
+                    <label>
+                      垫付人
+                      <Select
+                        value={renew[c.cycle.id].creditor_id}
+                        onChange={(e) => {
+                          const cid = Number(e.target.value);
+                          markEdited();
+                          setRenew((prev) => ({
+                            ...prev,
+                            [c.cycle.id]: {
+                              ...prev[c.cycle.id],
+                              creditor_id: cid,
+                            },
+                          }));
+                        }}
+                      >
+                        {catalog.users.map((u) => (
+                          <option key={u.id} value={u.id}>
+                            {u.name}
+                          </option>
+                        ))}
+                      </Select>
+                    </label>
+                  </div>
+                )}
+              </div>
+            );
+          })}
           {displayPreview?.expenses?.map((expense) => (
             <div key={expense.expense.id}>
               <Allocation value={expense} />
             </div>
           ))}
         </fieldset>
-        <footer>
-          <button className="button" disabled={busy} onClick={close}>
-            取消
-          </button>
-          <button
-            className="button primary"
-            disabled={
-              hasBillDraft ||
-              busy ||
-              (!pendingSubmission.current &&
-                (loading ||
-                  !preview ||
-                  preview.cycles.some((c) => c.can_settle === false) ||
-                  deleteIds.some((id) => !deleteScopes[id])))
-            }
-            onClick={settle}
-          >
-            {busy
-              ? "结算中…"
-              : pendingSubmission.current
-                ? "重试结算"
-                : "确认结算"}
-          </button>
-        </footer>
+        <div className="modal-footer">
+          <FormError error={error} />
+          <footer>
+            <button
+              type="button"
+              className="button"
+              disabled={busy}
+              onClick={close}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button primary"
+              disabled={
+                hasBillDraft ||
+                busy ||
+                (!pendingPayload &&
+                  (loading ||
+                    !preview ||
+                    preview.cycles.some((c) => c.can_settle === false)))
+              }
+              onClick={settle}
+            >
+              {busy ? "结算中…" : pendingPayload ? "重试结算" : "确认结算"}
+            </button>
+          </footer>
+        </div>
       </div>
     </Modal>
   );

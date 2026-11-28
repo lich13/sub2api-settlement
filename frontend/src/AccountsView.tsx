@@ -1,7 +1,5 @@
 import { memo, useMemo } from "react";
-import ChevronRight from "lucide-react/icons/chevron-right";
-import CircleAlert from "lucide-react/icons/circle-alert";
-import Edit3 from "lucide-react/icons/edit-3";
+import { ChevronRight, CircleAlert, Edit3 } from "./Icons";
 import { date, money } from "./api";
 import { Empty, Status } from "./Forms";
 import type { Account, Cycle, ExpenseCalculation } from "./types";
@@ -34,7 +32,7 @@ export const AccountsTable = memo(function AccountsTable({
   onConfirmStart: (cycle: Cycle) => void;
   onUpgrade: (account: Account) => void;
   onEditCycle: (account: Account, cycle?: Cycle) => void;
-  onSettle: (ids: number[], renew?: boolean) => void;
+  onSettle: (ids: number[]) => void;
   onDetail: (cycleId: number) => void;
 }) {
   const selectedSet = useMemo(() => new Set(selected), [selected]);
@@ -83,9 +81,6 @@ export const AccountsTable = memo(function AccountsTable({
               )}
               <td data-label="账号" className="account-name">
                 <div className="account-title">
-                  <span className={"platform" + (a.platform ? " " + a.platform : "")}>
-                    {(a.platform || "?").slice(0, 1).toUpperCase()}
-                  </span>
                   <div>
                     <strong>{a.name}</strong>
                     <small>
@@ -95,19 +90,20 @@ export const AccountsTable = memo(function AccountsTable({
                           ? `${!a.start_confirmed && a.start_mode === "date_estimate" ? "约 " + date(a.start_lower) + " — " + date(a.start_upper) : !a.start_confirmed && a.start_mode === "minute_estimate" ? "约 " + date(a.start_lower, "minute") : date(a.cycle.start)}${a.cycle.end ? " — " + date(a.cycle.end) : " 起"}`
                           : a.platform || "—"}
                     </small>
+                    {a.deleted && (
+                      <small className="warning-text">
+                        主站已删除 · 待结清本期
+                      </small>
+                    )}
                   </div>
                 </div>
               </td>
               <td data-label="成本" className="numeric amount">
-                {a.kind === "free" ? (
-                  money(0)
-                ) : a.kind === "paid" && a.cycle ? (
+                {a.kind === "paid" && a.cycle ? (
                   <>
-                    <span className="cost-kind">
-                      {a.cycle.cost_kind === "estimated"
-                        ? "待重新配置"
-                        : "准确成本"}
-                    </span>
+                    {a.cycle.cost_kind === "estimated" && (
+                      <span className="cost-kind">待重新配置</span>
+                    )}
                     {a.allocation_pending ? "待账单拆分" : money(a.cycle.cost_fen)}
                   </>
                 ) : (
@@ -140,18 +136,16 @@ export const AccountsTable = memo(function AccountsTable({
               </td>
               <td data-label="预计分摊" className="numeric">
                 <strong className="amount">
-                  {a.kind === "free"
-                    ? money(0)
-                    : a.allocation_pending
-                      ? "待账单拆分"
-                      : a.kind !== "paid" ||
-                          !a.cycle ||
-                          a.data_error ||
-                          (syncError && a.cycle.status === "open")
-                        ? "—"
-                        : money(a.mine?.amount_fen || 0)}
+                  {a.allocation_pending
+                    ? "待账单拆分"
+                    : a.kind !== "paid" ||
+                        !a.cycle ||
+                        a.data_error ||
+                        (syncError && a.cycle.status === "open")
+                      ? "—"
+                      : money(a.mine?.amount_fen || 0)}
                 </strong>
-                {a.mine?.self_covered && a.kind !== "free" && (
+                {a.mine?.self_covered && a.kind === "paid" && (
                   <small>自行承担</small>
                 )}
               </td>
@@ -202,7 +196,7 @@ export const AccountsTable = memo(function AccountsTable({
                       >
                         升级付费
                       </button>
-                    ) : (
+                    ) : !a.deleted || a.cycle?.status === "open" ? (
                       <button
                         className="text-button"
                         onClick={() =>
@@ -223,22 +217,14 @@ export const AccountsTable = memo(function AccountsTable({
                           "新周期"
                         )}
                       </button>
-                    )}
+                    ) : null}
                     {a.kind === "paid" && a.cycle?.status === "open" && (
-                      <>
-                        <button
-                          className="text-button"
-                          onClick={() => onSettle([a.cycle!.id])}
-                        >
-                          结算
-                        </button>
-                        <button
-                          className="text-button primary-text"
-                          onClick={() => onSettle([a.cycle!.id], true)}
-                        >
-                          结算并续费
-                        </button>
-                      </>
+                      <button
+                        className="text-button primary-text"
+                        onClick={() => onSettle([a.cycle!.id])}
+                      >
+                        结算
+                      </button>
                     )}
                   </div>
                 )}
@@ -290,9 +276,7 @@ export const ExpensesList = memo(function ExpensesList({
             <div className="expense-main">
               <div className="expense-title">
                 <strong>{expense.name}</strong>
-                <span>
-                  #{expense.id} · {expense.incurred_on}
-                </span>
+                <span>{expense.incurred_on}</span>
               </div>
               <div className="expense-amount">
                 <strong>{money(expense.cost_fen)}</strong>

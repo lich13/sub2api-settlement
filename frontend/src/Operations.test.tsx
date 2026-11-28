@@ -209,8 +209,9 @@ describe("AuditLog", () => {
     expect(dom.host!.querySelector('[role="alert"]')?.textContent).toContain("fixture export rejected");
   });
 
-  it("hides retired actions from filter options while keeping active maintenance and translating historical audit rows", async () => {
+  it("hides retired actions from filter options while translating historical audit rows", async () => {
     const retired = [
+      ["reset_estimated", "撤销旧待确认成本配置"],
       ["confirm_local_billing", "确认本地计费依据"],
       ["merge", "合并订单"],
       ["submit", "付款方结清"],
@@ -222,10 +223,7 @@ describe("AuditLog", () => {
       "fetch",
       vi.fn<typeof fetch>(async () =>
         response({
-          items: [
-            audit(1, "reset_estimated", "active-maint"),
-            ...retired.map(([key], idx) => audit(idx + 2, key, `hist-${key}`)),
-          ],
+          items: retired.map(([key], idx) => audit(idx + 1, key, `hist-${key}`)),
           next_before: null,
         }),
       ),
@@ -237,8 +235,6 @@ describe("AuditLog", () => {
     ).map((opt) => opt.value);
     expect(optionValues).toContain("settle");
     expect(optionValues).toContain("confirm_vendor_bill");
-    expect(optionValues).toContain("reset_estimated");
-    expect(dom.host!.textContent).toContain("撤销旧待确认成本配置");
     for (const [key, label] of retired) {
       expect(optionValues).not.toContain(key);
       expect(dom.host!.textContent).toContain(label);

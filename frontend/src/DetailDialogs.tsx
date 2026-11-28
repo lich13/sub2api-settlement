@@ -1,8 +1,13 @@
 import { useState } from "react";
-import ChevronRight from "lucide-react/icons/chevron-right";
+import { ChevronRight } from "./Icons";
 import { date, money } from "./api";
-import { DeletionTargets, type DeletionScopeValue } from "./DeletionScope";
-import { Allocation, Empty, FormError, StartConfirmation, Status } from "./Forms";
+import {
+  Allocation,
+  Empty,
+  FormError,
+  StartConfirmation,
+  Status,
+} from "./Forms";
 import { Modal } from "./Modal";
 import { NettingDetails } from "./Netting";
 import type {
@@ -32,7 +37,6 @@ export type ConfirmState = {
   text: string;
   action: (memo?: { note?: string; reference?: string }) => Promise<unknown>;
   payment?: boolean;
-  deletionScope?: DeletionScopeValue;
 };
 
 export function StartConfirmDialog({
@@ -84,7 +88,7 @@ export function DetailDialog({
   const title = isNetting
     ? "对冲明细"
     : detail.order
-      ? `订单 #${detail.order.id}`
+      ? "订单明细"
       : "source_type" in detail.snapshot &&
           detail.snapshot.source_type === "fixed_expense"
         ? "固定费用明细"
@@ -146,10 +150,12 @@ export function DetailDialog({
 
 export function InboxDialog({
   items,
+  loading = false,
   onClose,
   onOpenOrder,
 }: {
   items: InboxItem[];
+  loading?: boolean;
   onClose: () => void;
   onOpenOrder: (orderId: number) => void;
 }) {
@@ -182,7 +188,9 @@ export function InboxDialog({
             </div>
           ),
         )}
-        {!items.length && <Empty text="暂无通知" />}
+        {!items.length && (
+          <Empty text={loading ? "正在读取通知…" : "暂无通知"} />
+        )}
       </div>
     </Modal>
   );
@@ -212,9 +220,6 @@ export function ConfirmActionDialog({
     >
       <div className="form">
         <p className="confirm-text">{confirm.text}</p>
-        {confirm.deletionScope && (
-          <DeletionTargets value={confirm.deletionScope} />
-        )}
         {confirm.payment && (
           <>
             <label>

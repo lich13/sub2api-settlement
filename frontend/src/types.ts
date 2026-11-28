@@ -25,6 +25,8 @@ export type Cycle = {
   allocation_pending?: boolean;
   vendor_id?: number | null;
   vendor_period_id?: number | null;
+  vendor_period_version?: number | null;
+  vendor_period_name?: string | null;
   account_deleted?: boolean | number;
   current_name?: string;
   id: number;
@@ -83,6 +85,7 @@ export type Account = {
 };
 export type Overview = {
   vendor_totals?: {id:number;members:{cycle_id:number;amount_fen:number|null;allocation_pending:boolean}[]}[];
+  unread_count?: number;
   account_revision?: string;
   account_sync_error?: string | null;
   accounts: Account[];

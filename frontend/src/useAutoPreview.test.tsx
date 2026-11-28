@@ -205,4 +205,48 @@ describe("useAutoPreview", () => {
       end: "2026-10-02T02:00:00.000Z",
     });
   });
+
+  it("retains lastPreview during reloads, preserves fresh preview across transient pause, and defers hidden-tab expiry until visible", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-10-01T00:00:00.000Z"));
+    const first = preview("p1", 1_000);
+    const second = preview("p2", 60_000);
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(response(first))
+      .mockResolvedValueOnce(response(second));
+    vi.stubGlobal("fetch", fetcher);
+    const input: HookInput = {
+      ids: [1], expenseIds: [], end: "2026-10-01T10:00", revision: "r1",
+    };
+
+    await mount(input);
+    await advance(0);
+    expect(current()).toMatchObject({ preview: first, lastPreview: first, stale: false });
+
+    // Transient pause/resume while unexpired does not refetch or clear preview.
+    await rerender({ ...input, paused: true });
+    await advance(200);
+    await rerender({ ...input, paused: false });
+    await advance(0);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(current().preview).toEqual(first);
+
+    // Expiry while document.hidden defers refresh until visibilitychange.
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    try {
+      await advance(900);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      Object.defineProperty(document, "hidden", { configurable: true, value: false });
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(current().lastPreview).toEqual(first);
+      expect(current().stale).toBe(true);
+      await advance(0);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(current()).toMatchObject({ preview: second, lastPreview: second, stale: false });
+    } finally {
+      Object.defineProperty(document, "hidden", { configurable: true, value: false });
+    }
+  });
 });

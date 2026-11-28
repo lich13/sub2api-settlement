@@ -1,7 +1,7 @@
-import ChevronDown from "lucide-react/icons/chevron-down";
-import { Empty, FormError } from "./Forms";
-import { Select } from "./Select";
 import { useEffect, useRef, useState } from "react";
+import { ChevronDown } from "./Icons";
+import { Empty, FormError } from "./Forms";
+import { Select } from "./Modal";
 import { api, date, downloadCsv, fromInput, money } from "./api";
 
 const activeActions: [string, string][] = [
@@ -36,10 +36,10 @@ const activeActions: [string, string][] = [
   ["mark_paid", "管理员标记结清"],
   ["netting_payment", "对冲结清"],
   ["void", "作废结算"],
-  ["reset_estimated", "撤销旧待确认成本配置"],
 ];
 const actions: Record<string, string> = {
   ...Object.fromEntries(activeActions),
+  reset_estimated: "撤销旧待确认成本配置",
   confirm_local_billing: "确认本地计费依据",
   merge: "合并订单",
   submit: "付款方结清",
@@ -52,60 +52,233 @@ type AuditPayload = {
   after?: { cost_fen?: number };
   [key: string]: unknown;
 };
-type Audit = { id:number; actor_name:string; action:string; entity_id:number; created_at:string; payload: AuditPayload };
-type AuditPage = {items:Audit[];next_before:number|null};
-type Status = {last_sync:string|null;sync_error:string|null;accounts:{checked_at:string|null;error:string|null};pending_deletions:number;checkpoint:null|{mode:string;watermark:number;last_reconciled:string}};
+type Audit = {
+  id: number;
+  actor_name: string;
+  action: string;
+  entity_id: number;
+  created_at: string;
+  payload: AuditPayload;
+};
+type AuditPage = { items: Audit[]; next_before: number | null };
+type Status = {
+  last_sync: string | null;
+  sync_error: string | null;
+  accounts: { checked_at: string | null; error: string | null };
+  pending_deletions: number;
+  checkpoint: null | { mode: string; watermark: number; last_reconciled: string };
+};
 
 export function OperationStatus() {
-  const [status,setStatus] = useState<Status|null>(null);
-  const [error,setError] = useState("");
+  const [status, setStatus] = useState<Status | null>(null);
+  const [error, setError] = useState("");
   useEffect(() => {
-    let active=true;
-    async function load(){if(document.visibilityState==="hidden")return;try{const value=await api<Status>("/operations/status");if(active){setStatus(value);setError("");}}catch(e){if(active)setError((e as Error).message);}}
-    void load();const timer=setInterval(()=>void load(),15000);document.addEventListener("visibilitychange",load);
-    return()=>{active=false;clearInterval(timer);document.removeEventListener("visibilitychange",load);};
-  },[]);
+    let active = true;
+    async function load() {
+      if (document.visibilityState === "hidden") return;
+      try {
+        const value = await api<Status>("/operations/status");
+        if (active) {
+          setStatus(value);
+          setError("");
+        }
+      } catch (e) {
+        if (active) setError((e as Error).message);
+      }
+    }
+    void load();
+    const timer = setInterval(() => void load(), 15_000);
+    document.addEventListener("visibilitychange", load);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", load);
+    };
+  }, []);
   const alerts = [
     ...new Set(
-      [error, status?.sync_error, status?.accounts.error].filter(
+      [error, status?.sync_error, status?.accounts?.error].filter(
         (msg): msg is string => !!msg,
       ),
     ),
   ];
-  return <section className="operation-status" aria-label="同步状态">
-    <div><span>消费同步</span><b>{status?.sync_error ? "同步异常" : status?.last_sync ? date(status.last_sync) : "尚未同步"}</b></div>
-    <div><span>账号核对</span><b>{status?.accounts.error ? "核对异常" : status?.accounts.checked_at ? date(status.accounts.checked_at) : "尚未核对"}</b></div>
-    <div><span>待处理删除</span><b>{status?.pending_deletions ?? "—"}</b></div>
-    {status?.checkpoint && <div><span>全量对账</span><b>{date(status.checkpoint.last_reconciled)}</b></div>}
-    {alerts.map(msg => <FormError key={msg} error={msg} />)}
-  </section>;
+  return (
+    <section className="operation-status" aria-label="同步状态">
+      <div>
+        <span>消费同步</span>
+        <b>
+          {status?.sync_error
+            ? "同步异常"
+            : status?.last_sync
+              ? date(status.last_sync)
+              : "尚未同步"}
+        </b>
+      </div>
+      <div>
+        <span>账号核对</span>
+        <b>
+          {status?.accounts?.error
+            ? "核对异常"
+            : status?.accounts?.checked_at
+              ? date(status.accounts.checked_at)
+              : "尚未核对"}
+        </b>
+      </div>
+      <div>
+        <span>待处理删除</span>
+        <b>{status?.pending_deletions ?? "—"}</b>
+      </div>
+      {status?.checkpoint && (
+        <div>
+          <span>全量对账</span>
+          <b>{date(status.checkpoint.last_reconciled)}</b>
+        </div>
+      )}
+      {alerts.map((msg) => (
+        <FormError key={msg} error={msg} />
+      ))}
+    </section>
+  );
 }
 
 export function AuditLog() {
-  const [action,setAction]=useState("");const [from,setFrom]=useState("");const [to,setTo]=useState("");
-  const [page,setPage]=useState<AuditPage>({items:[],next_before:null});const [error,setError]=useState("");const [busy,setBusy]=useState(false);
-  const generation=useRef(0);const query=new URLSearchParams();if(action)query.set("action",action);
-  let invalid=false;
-  try{if(from)query.set("from",fromInput(from));if(to)query.set("to",fromInput(to));if(from&&to&&from>=to)invalid=true;}catch{invalid=true;}
-  const search=query.toString();
-  async function load(before?:number){
-    const ticket=++generation.current;setBusy(true);setError("");
-    try{const value=await api<AuditPage>(`/audit?${search}${before?`&before=${before}`:""}`);if(ticket===generation.current)setPage(old=>before?{...value,items:[...old.items,...value.items]}:value);}
-    catch(e){if(ticket===generation.current)setError((e as Error).message);}finally{if(ticket===generation.current)setBusy(false);}
+  const [action, setAction] = useState("");
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [page, setPage] = useState<AuditPage>({ items: [], next_before: null });
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const generation = useRef(0);
+  const query = new URLSearchParams();
+  if (action) query.set("action", action);
+  let invalid = false;
+  try {
+    if (from) query.set("from", fromInput(from));
+    if (to) query.set("to", fromInput(to));
+    if (from && to && from >= to) invalid = true;
+  } catch {
+    invalid = true;
   }
-  useEffect(()=>{setPage({items:[],next_before:null});if(invalid){setError("请检查起止时间");setBusy(false);return;}void load();return()=>{generation.current++;};},[search,invalid]);
-  async function download(){setBusy(true);setError("");try{await downloadCsv(`/audit.csv?${search}`,"settlement-audit.csv");}catch(e){setError((e as Error).message);}finally{setBusy(false);}}
-  return <section aria-label="操作记录">
-    <div className="audit-filters">
-      <label>操作<Select value={action} onChange={e=>setAction(e.target.value)}><option value="">全部操作</option>{activeActions.map(([key,label])=><option key={key} value={key}>{label}</option>)}</Select></label>
-      <label>开始时间<input type="datetime-local" value={from} onChange={e=>setFrom(e.target.value)}/></label>
-      <label>结束时间<input type="datetime-local" value={to} onChange={e=>setTo(e.target.value)}/></label>
-      <button className="button" disabled={busy||invalid} onClick={download}>导出 CSV</button>
-    </div>
-    <FormError error={error} />
-    {!!page.items.length&&<div className="audit-list">{page.items.map(a=><div key={a.id}><div><strong>{actions[a.action]||a.action}</strong><span>{a.actor_name} · #{a.entity_id}</span>{a.action==="edit_cycle"&&typeof a.payload.before?.cost_fen==="number"&&typeof a.payload.after?.cost_fen==="number"&&<b>{money(a.payload.before.cost_fen)} → {money(a.payload.after.cost_fen)}</b>}<details><summary>记录内容<ChevronDown size={16} /></summary><pre>{JSON.stringify(a.payload,null,2)}</pre></details></div><time>{date(a.created_at)}</time></div>)}</div>}
-    {!page.items.length&&!busy&&!error&&<Empty text="暂无操作记录" />}
-    {page.next_before&&<button className="button audit-more" disabled={busy} onClick={()=>load(page.next_before!)}>加载更多</button>}
-    {busy&&<p className="muted" role="status">正在读取…</p>}
-  </section>;
+  const search = query.toString();
+  async function load(before?: number) {
+    const ticket = ++generation.current;
+    setBusy(true);
+    setError("");
+    try {
+      const value = await api<AuditPage>(
+        `/audit?${search}${before ? `&before=${before}` : ""}`,
+      );
+      if (ticket === generation.current)
+        setPage((old) =>
+          before ? { ...value, items: [...old.items, ...value.items] } : value,
+        );
+    } catch (e) {
+      if (ticket === generation.current) setError((e as Error).message);
+    } finally {
+      if (ticket === generation.current) setBusy(false);
+    }
+  }
+  useEffect(() => {
+    setPage({ items: [], next_before: null });
+    if (invalid) {
+      setError("请检查起止时间");
+      setBusy(false);
+      return;
+    }
+    void load();
+    return () => {
+      generation.current++;
+    };
+  }, [search, invalid]);
+  async function download() {
+    setBusy(true);
+    setError("");
+    try {
+      await downloadCsv(`/audit.csv?${search}`, "settlement-audit.csv");
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section aria-label="操作记录">
+      <div className="audit-filters">
+        <label>
+          操作
+          <Select value={action} onChange={(e) => setAction(e.target.value)}>
+            <option value="">全部操作</option>
+            {activeActions.map(([key, label]) => (
+              <option key={key} value={key}>
+                {label}
+              </option>
+            ))}
+          </Select>
+        </label>
+        <label>
+          开始时间
+          <input
+            type="datetime-local"
+            value={from}
+            onChange={(e) => setFrom(e.target.value)}
+          />
+        </label>
+        <label>
+          结束时间
+          <input
+            type="datetime-local"
+            value={to}
+            onChange={(e) => setTo(e.target.value)}
+          />
+        </label>
+        <button className="button" disabled={busy || invalid} onClick={download}>
+          导出 CSV
+        </button>
+      </div>
+      <FormError error={error} />
+      {!!page.items.length && (
+        <div className="audit-list">
+          {page.items.map((a) => (
+            <div key={a.id}>
+              <div>
+                <strong>{actions[a.action] || a.action}</strong>
+                <span>{a.actor_name}</span>
+                {a.action === "edit_cycle" &&
+                  typeof a.payload.before?.cost_fen === "number" &&
+                  typeof a.payload.after?.cost_fen === "number" && (
+                    <b>
+                      {money(a.payload.before.cost_fen)} →{" "}
+                      {money(a.payload.after.cost_fen)}
+                    </b>
+                  )}
+                <details>
+                  <summary>
+                    记录内容
+                    <ChevronDown size={16} />
+                  </summary>
+                  <pre>{JSON.stringify(a.payload, null, 2)}</pre>
+                </details>
+              </div>
+              <time>{date(a.created_at)}</time>
+            </div>
+          ))}
+        </div>
+      )}
+      {!page.items.length && !busy && !error && <Empty text="暂无操作记录" />}
+      {page.next_before && (
+        <button
+          className="button audit-more"
+          disabled={busy}
+          onClick={() => load(page.next_before!)}
+        >
+          加载更多
+        </button>
+      )}
+      {busy && (
+        <p className="muted" role="status">
+          正在读取…
+        </p>
+      )}
+    </section>
+  );
 }

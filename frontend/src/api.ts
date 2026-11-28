@@ -54,7 +54,9 @@ export async function api<T = any>(
     const detail =
       data !== INVALID_JSON && data && typeof data.detail === "string"
         ? data.detail
-        : "输入格式不正确，请检查金额和时间";
+        : response.status >= 500
+          ? "服务暂时不可用，请稍后重试"
+          : "输入格式不正确，请检查金额和时间";
     throw new ApiError(detail, response.status);
   }
   if (data === INVALID_JSON) {

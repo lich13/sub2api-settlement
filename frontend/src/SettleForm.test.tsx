@@ -563,24 +563,43 @@ describe("SettleForm preview integration", () => {
     expect(settlementPreviewCalls).toBe(2);
   });
 
-  it("keeps renewal and deletion mutually exclusive and binds deletion scope inline without a second checkbox", async () => {
+  it("switches smoothly between renewal and one-step deletion without locking checkboxes or fetching deletion-scope", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-10-01T00:00:00.000Z"));
-    const scopeDeferred = deferred<Response>();
     const fetcher = vi.fn<typeof fetch>(async input => {
       const path = String(input);
       if (path.endsWith("/previews")) return response(preview(cycle(), "settlement-preview-delete"));
-      if (path.endsWith("/deletion-scope")) return scopeDeferred.promise;
       if (path.endsWith("/settlements")) return response({ deletions: [{ id: 12, account_id: 1, account_name: "Shared account", settlement_id: 88, status: "failed", version: 1, error: "upstream unavailable", updated_at: "2026-10-01T00:00:00Z" }] });
       return response({});
     });
     vi.stubGlobal("fetch", fetcher);
     const done = vi.fn();
 
-    await render(<SettleForm {...formProps({ done })} />);
+    await render(<SettleForm {...formProps({ done, renewByDefault: true })} />);
     await advance(0);
     const renewal = checkbox("结算后续期");
     const deletion = checkbox("出单后删除账号");
+    expect(renewal.checked).toBe(true);
+    expect(deletion.disabled).toBe(false);
+
+    // Checking deletion automatically unchecks renewal without disabling either checkbox or calling /deletion-scope.
+    await act(async () => {
+      deletion.click();
+      await Promise.resolve();
+    });
+    expect(deletion.checked).toBe(true);
+    expect(renewal.checked).toBe(false);
+    expect(renewal.disabled).toBe(false);
+    expect(fetcher.mock.calls.some(([input]) => String(input).includes("deletion-scope"))).toBe(false);
+    expect(button("确认结算").disabled).toBe(false);
+
+    // Clicking renewal unchecks deletion, and clicking deletion again switches back cleanly.
+    await act(async () => {
+      renewal.click();
+      await Promise.resolve();
+    });
+    expect(renewal.checked).toBe(true);
+    expect(deletion.checked).toBe(false);
 
     await act(async () => {
       deletion.click();
@@ -588,25 +607,116 @@ describe("SettleForm preview integration", () => {
     });
     expect(deletion.checked).toBe(true);
     expect(renewal.checked).toBe(false);
-    expect(renewal.disabled).toBe(true);
-    expect(button("确认结算").disabled).toBe(true);
-
-    await act(async () => {
-      scopeDeferred.resolve(response({ account_id: 1, digest: "a".repeat(64), targets: [{ id: 1, name: "Shared account", shadow: false }] }));
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(dom.host!.querySelector(".deletion-scope input[type=checkbox]")).toBeNull();
-    expect(button("确认结算").disabled).toBe(false);
 
     await click(button("确认结算"));
     const settlementCall = fetcher.mock.calls.find(([input]) => String(input).endsWith("/settlements"));
-    expect(JSON.parse(String(settlementCall?.[1]?.body))).toMatchObject({
+    const body = JSON.parse(String(settlementCall?.[1]?.body));
+    expect(body).toEqual({
       preview_id: "settlement-preview-delete",
+      renewals: [],
       delete_cycle_ids: [7],
-      delete_scopes: { "7": "a".repeat(64) },
     });
+    expect(body).not.toHaveProperty("delete_scopes");
     expect(done).toHaveBeenCalledWith("已出单，删除未完成。请在管理视图中查看。");
+  });
+
+  it("supports group-wide delete mutual exclusion with group renewal, hides zero-share rows, and unlocks 5xx retry on edit", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-10-01T00:00:00.000Z"));
+    const m1 = groupCycle(201, 2001, { name: "Group Member 1", vendor_period_id: 66 });
+    const m2 = groupCycle(202, 2002, { name: "Group Member 2", vendor_period_id: 66 });
+    const period = groupPeriod([m1, m2], { id: 66, cost_fen: 10_000, version: 3 });
+    let settleAttempts = 0;
+    const fetcher = vi.fn<typeof fetch>(async input => {
+      const path = String(input);
+      if (path.endsWith("/previews")) {
+        return response({
+          id: "group-5xx-preview",
+          expires_at: new Date(Date.now() + 120_000).toISOString(),
+          cycles: [
+            calculation(m1, {
+              vendor_period: period,
+              allocations: [
+                { user_id: 1, user_name: "Active User", consumption: "10.00", amount_fen: 10_000, share: "1", self_covered: false },
+                { user_id: 2, user_name: "Zero Noise User", consumption: "0", amount_fen: 0, share: "0", self_covered: false },
+              ],
+            }),
+            calculation(m2, { vendor_period: period, allocations: [] }),
+          ],
+        });
+      }
+      if (path.endsWith("/settlements")) {
+        settleAttempts += 1;
+        if (settleAttempts === 1) {
+          return response({ detail: "upstream timeout" }, 503);
+        }
+        return response({ deletions: [{ id: 1, account_id: 2001, account_name: "Group Member 1", settlement_id: 9, status: "queued", version: 1, error: null, updated_at: "2026-10-01T00:00:00Z" }] });
+      }
+      return response({});
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const done = vi.fn();
+
+    await render(<SettleForm {...formProps({
+      ids: [201, 202],
+      cycles: [m1, m2],
+      vendorPeriods: [period],
+      renewByDefault: true,
+      done,
+    })} />);
+    await advance(0);
+
+    // Zero-share allocation row is hidden while positive row is rendered.
+    expect(dom.host!.textContent).toContain("Active User");
+    expect(dom.host!.textContent).not.toContain("Zero Noise User");
+
+    // VendorBillPanel <details> starts collapsed when start is confirmed and no CSV/manual basis exists.
+    const vendorDetails = dom.host!.querySelector<HTMLDetailsElement>("details.vendor-bill")!;
+    expect(vendorDetails.open).toBe(false);
+
+    const groupRenewal = checkbox("结算后整组续费");
+    const groupDelete = checkbox("出单后删除整组账号");
+    expect(groupRenewal.checked).toBe(true);
+    expect(groupDelete.checked).toBe(false);
+
+    // Checking "出单后删除整组账号" automatically unchecks group renewal and checks all live members.
+    await act(async () => {
+      groupDelete.click();
+      await Promise.resolve();
+    });
+    expect(groupDelete.checked).toBe(true);
+    expect(groupRenewal.checked).toBe(false);
+
+    // Trigger a 503 failure: button offers "重试结算", but fieldset is NOT disabled!
+    await click(button("确认结算"));
+    expect(dom.host!.textContent).toContain("upstream timeout");
+    expect(button("重试结算").disabled).toBe(false);
+    expect(dom.host!.querySelector("fieldset")!.disabled).toBe(false);
+
+    // Unchecking one member's delete unlocks pendingPayload immediately ("确认结算") and allows partial delete + group renewal!
+    const memberDeleteChecks = Array.from(
+      dom.host!.querySelectorAll<HTMLInputElement>(".cycle-post-actions input[type=checkbox]"),
+    );
+    expect(memberDeleteChecks).toHaveLength(2);
+    await act(async () => {
+      memberDeleteChecks[1].click();
+      groupRenewal.click();
+      await Promise.resolve();
+    });
+    expect(groupDelete.checked).toBe(false);
+    expect(groupRenewal.checked).toBe(true);
+    expect(button("确认结算").disabled).toBe(false);
+
+    await click(button("确认结算"));
+    const settleCalls = fetcher.mock.calls.filter(([input]) => String(input).endsWith("/settlements"));
+    expect(settleCalls).toHaveLength(2);
+    expect(JSON.parse(String(settleCalls[1][1]?.body))).toEqual({
+      preview_id: "group-5xx-preview",
+      renewals: [],
+      vendor_renewals: [{ period_id: 66, version: 3, cost: "100.00", creditor_id: 1 }],
+      delete_cycle_ids: [201],
+    });
+    expect(done).toHaveBeenCalledWith("已出单，正在删除账号");
   });
 
   it("renders start confirmation above bill import, defaults end to unique bill_end, collapses optional single-account bill panel, and does not lock drafts on mode switch without CSV", async () => {

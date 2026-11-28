@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import ArrowDownLeft from "lucide-react/icons/arrow-down-left";
-import Bell from "lucide-react/icons/bell";
-import CircleCheck from "lucide-react/icons/circle-check";
-import Layers3 from "lucide-react/icons/layers-3";
-import Plus from "lucide-react/icons/plus";
-import Search from "lucide-react/icons/search";
-import Settings2 from "lucide-react/icons/settings-2";
-import Wallet from "lucide-react/icons/wallet";
+import {
+  ArrowDownLeft,
+  Bell,
+  CircleCheck,
+  Layers3,
+  Plus,
+  Search,
+  Settings2,
+  Wallet,
+} from "./Icons";
 import { api, ApiError, formatVersion, money, setCsrf } from "./api";
 import type {
   Account,
@@ -33,12 +35,11 @@ import {
   visibleVendorGroups,
   type GroupAction,
 } from "./Vendors";
-import { CycleForm, Empty, ExpenseForm, FormError, UpgradeForm } from "./Forms";
+import { CycleForm, Empty, ExpenseForm, FormError } from "./Forms";
 import { SettleForm } from "./SettleForm";
-import { Select } from "./Select";
+import { Select } from "./Modal";
 import { NettingList, NettingReceivables } from "./Netting";
 import { AuditLog, OperationStatus } from "./Operations";
-import type { DeletionScopeValue } from "./DeletionScope";
 import { AccountsTable, ExpensesList } from "./AccountsView";
 import { DeletionsList, ManageCyclesTable } from "./ManageView";
 import {
@@ -72,10 +73,10 @@ export function App() {
   }>({
     cycles: [],
   });
-  const [inbox, setInbox] = useState<{ items: InboxItem[]; unread: number }>({
-    items: [],
-    unread: 0,
-  });
+  const [inboxItems, setInboxItems] = useState<InboxItem[]>([]);
+  const [inboxLoading, setInboxLoading] = useState(false);
+  const [unread, setUnread] = useState(0);
+  const markingRead = useRef(false);
   const [selected, setSelected] = useState<number[]>([]);
   const [form, setForm] = useState<{
     account?: Account;
@@ -93,7 +94,6 @@ export function App() {
   const [settlement, setSettlement] = useState<{
     ids: number[];
     expenseIds: number[];
-    renew: boolean;
   } | null>(null);
   const [detail, setDetail] = useState<DetailState | null>(null);
   const [showInbox, setShowInbox] = useState(false);
@@ -134,16 +134,33 @@ export function App() {
       overviewSource && {
         ...overviewSource,
         accounts: overviewSource.accounts
-          .filter((a) => !active || active.has(a.id))
-          .map((a) => ({
-            ...a,
-            name: currentName(a.id, a.name, overviewSource.account_revision),
-            cycle: a.cycle
-              ? currentCycle(a.cycle, overviewSource.account_revision)
-              : null,
-          })),
+          .filter(
+            (a) => !active || active.has(a.id) || a.cycle?.status === "open",
+          )
+          .map((a) => {
+            const isDeleted =
+              active &&
+              accountState &&
+              accountState.revision >= (overviewSource.account_revision || "")
+                ? !active.has(a.id)
+                : a.deleted;
+            return {
+              ...a,
+              deleted: isDeleted,
+              name: currentName(a.id, a.name, overviewSource.account_revision),
+              cycle: a.cycle
+                ? {
+                    ...currentCycle(
+                      a.cycle,
+                      overviewSource.account_revision,
+                    ),
+                    account_deleted: isDeleted ? true : a.cycle.account_deleted,
+                  }
+                : null,
+            };
+          }),
       },
-    [overviewSource, active, currentName, currentCycle],
+    [overviewSource, active, accountState, currentName, currentCycle],
   );
   const catalog = useMemo(
     () =>
@@ -161,11 +178,17 @@ export function App() {
   const history = useMemo(
     () => ({
       ...historySource,
-      cycles: historySource.cycles
-        .filter((c) => !active || active.has(c.account_id))
-        .map((c) => currentCycle(c, historySource.account_revision)),
+      cycles: historySource.cycles.map((c) => {
+        const updated = currentCycle(c, historySource.account_revision);
+        return active &&
+          accountState &&
+          accountState.revision >= (historySource.account_revision || "") &&
+          !active.has(c.account_id)
+          ? { ...updated, account_deleted: true }
+          : updated;
+      }),
     }),
-    [historySource, active, currentCycle],
+    [historySource, active, accountState, currentCycle],
   );
   const vendors = useMemo(
     () =>
@@ -195,10 +218,18 @@ export function App() {
           })),
         })),
       })),
-    [vendorsSource, vendorRevision, active, accountState, currentName, currentCycle],
+    [
+      vendorsSource,
+      vendorRevision,
+      active,
+      accountState,
+      currentName,
+      currentCycle,
+    ],
   );
   const refreshSequence = useRef(0);
   const detailSequence = useRef(0);
+  const inboxSequence = useRef(0);
   function closeDetail() {
     ++detailSequence.current;
     setDetail(null);
@@ -206,44 +237,20 @@ export function App() {
 
   useEffect(() => {
     if (!active) return;
-    const known = [
-      ...(overviewSource?.accounts.flatMap((a) => (a.cycle ? [a.cycle] : [])) ||
-        []),
-      ...historySource.cycles,
-    ];
-    const removed = new Set(
-      known
-        .filter((c) => !active.has(c.account_id) && !c.vendor_period_id)
-        .map((c) => c.id),
-    );
-    if (
-      (tab === "accounts" && costView === "accounts") ||
-      (tab === "manage" && manageTab === "cycles")
-    ) {
-      setSelected((prev) =>
-        prev.some((id) => removed.has(id))
-          ? prev.filter((id) => !removed.has(id))
-          : prev,
-      );
-    }
-    if (settlement?.ids.some((id) => removed.has(id))) {
-      setSettlement(null);
-      setError("账号已删除，结算窗口已关闭");
-    }
-    const editedAccount =
-      form?.account?.id ?? form?.upgrade?.id ?? form?.cycle?.account_id;
-    if (editedAccount && !active.has(editedAccount)) {
+    const editedNewAccount = form?.upgrade?.id ?? (!form?.cycle ? form?.account?.id : undefined);
+    if (editedNewAccount && !active.has(editedNewAccount)) {
       setForm(null);
       setError("账号已删除，请选择其他账号");
     }
-    if (startCycle && !active.has(startCycle.account_id)) setStartCycle(null);
-  }, [accountState, overviewSource, historySource, tab, costView, manageTab]);
+  }, [active, form]);
 
   useEffect(() => {
-    document.documentElement.dataset.theme =
-      new URLSearchParams(location.search).get("theme") === "dark"
-        ? "dark"
-        : "light";
+    const theme = new URLSearchParams(location.search).get("theme");
+    if (theme === "dark" || theme === "light") {
+      document.documentElement.dataset.theme = theme;
+    } else {
+      delete document.documentElement.dataset.theme;
+    }
     api<Actor>("/me")
       .then((u) => {
         setCsrf(u.csrf, u.id);
@@ -251,6 +258,7 @@ export function App() {
       })
       .catch((e) => setError(e.message));
   }, []);
+
   useEffect(() => {
     const clear = () => {
       setCsrf("");
@@ -262,11 +270,15 @@ export function App() {
       setHistory({ cycles: [] });
       setDeletions([]);
       ++refreshSequence.current;
+      ++inboxSequence.current;
       setOrders([]);
       setBalances([]);
       setPayments([]);
       setExpenses([]);
-      setInbox({ items: [], unread: 0 });
+      setInboxItems([]);
+      setInboxLoading(false);
+      setUnread(0);
+      markingRead.current = false;
       setForm(null);
       setSettlement(null);
       closeDetail();
@@ -277,6 +289,7 @@ export function App() {
     window.addEventListener("settlement:expired", clear);
     return () => window.removeEventListener("settlement:expired", clear);
   }, []);
+
   const refreshing = useRef(false);
   async function refresh(background = false) {
     if (!me) return;
@@ -314,7 +327,6 @@ export function App() {
     try {
       const [
         data,
-        messages,
         accounts,
         supplierData,
         receivableNet,
@@ -324,7 +336,6 @@ export function App() {
         jobs,
       ] = await Promise.all([
         needOverview ? api<Overview>("/overview") : Promise.resolve(null),
-        api<{ items: InboxItem[]; unread: number }>("/inbox"),
         needCatalog ? api<Catalog>("/catalog") : Promise.resolve(null),
         needVendors
           ? api<{ vendors: Vendor[]; account_revision?: string }>("/vendors")
@@ -356,8 +367,12 @@ export function App() {
           : Promise.resolve(null),
       ]);
       if (sequence !== refreshSequence.current) return;
-      if (data) setOverview(data);
-      setInbox(messages);
+      if (data) {
+        setOverview(data);
+        if (!markingRead.current && typeof data.unread_count === "number") {
+          setUnread(data.unread_count);
+        }
+      }
       if (accounts) setCatalog(accounts);
       if (supplierData) {
         setVendors(supplierData.vendors);
@@ -379,6 +394,7 @@ export function App() {
       if (sequence === refreshSequence.current) refreshing.current = false;
     }
   }
+
   const latestRefresh = useRef(refresh);
   latestRefresh.current = refresh;
   useEffect(() => {
@@ -391,7 +407,11 @@ export function App() {
         void latestRefresh.current(background);
       }
     };
-    const onVisible = () => poll(false);
+    const onVisible = () => {
+      if (!document.hidden) {
+        poll(false);
+      }
+    };
     const timer = setInterval(() => poll(true), 10_000);
     document.addEventListener("visibilitychange", onVisible);
     return () => {
@@ -421,11 +441,13 @@ export function App() {
       void latestRefresh.current();
     discoveredAccounts.current = added;
   }, [accountState, overviewSource, tab, manageTab]);
+
   useEffect(() => {
     if (!toast) return;
     const timer = setTimeout(() => setToast(""), 3500);
     return () => clearTimeout(timer);
   }, [toast]);
+
   function move(next: string) {
     closeDetail();
     setTab(next);
@@ -434,6 +456,7 @@ export function App() {
     setFilter("all");
     setError("");
   }
+
   const allVendorPeriods = useMemo(
     () => vendors.flatMap((v) => v.periods),
     [vendors],
@@ -442,12 +465,15 @@ export function App() {
     () => allVendorPeriods.filter((p) => p.status === "open"),
     [allVendorPeriods],
   );
+  const archivedVendorIds = useMemo(
+    () => new Set(vendors.filter((v) => !!v.archived_at).map((v) => v.id)),
+    [vendors],
+  );
   const beginSettlement = useCallback(
-    (ids: number[], renew = false) => {
+    (ids: number[]) => {
       setSettlement({
         ids: expandVendorSelection(ids, openVendorPeriods),
         expenseIds: [],
-        renew,
       });
     },
     [openVendorPeriods],
@@ -479,6 +505,7 @@ export function App() {
       setForm({ account, ...(cycle ? { cycle } : {}) }),
     [],
   );
+
   async function run(action: () => Promise<unknown>, message = "已保存") {
     setBusy(true);
     setError("");
@@ -501,15 +528,50 @@ export function App() {
   }
   const latestRun = useRef(run);
   latestRun.current = run;
+
   async function saved(message?: string) {
     setError("");
     setForm(null);
     setSettlement(null);
     setSelected([]);
     setToast(message || "已保存");
-    await refreshAccountState();
-    await refresh();
+    await Promise.all([refreshAccountState(), refresh()]);
   }
+
+  function openInbox() {
+    setShowInbox(true);
+    const ticket = ++inboxSequence.current;
+    setInboxLoading(true);
+    void api<{ items: InboxItem[]; unread: number }>("/inbox")
+      .then((res) => {
+        if (ticket !== inboxSequence.current) return;
+        setInboxItems(res.items);
+        if (!markingRead.current && unread === 0 && res.unread > 0) {
+          setUnread(0);
+          void api("/inbox/read", "POST").catch(() => {});
+        }
+      })
+      .catch((e) => {
+        if (ticket === inboxSequence.current) setError((e as Error).message);
+      })
+      .finally(() => {
+        if (ticket === inboxSequence.current) setInboxLoading(false);
+      });
+
+    if (unread > 0) {
+      setUnread(0);
+      markingRead.current = true;
+      void api("/inbox/read", "POST")
+        .catch(() => {
+          markingRead.current = false;
+          void latestRefresh.current(false);
+        })
+        .finally(() => {
+          markingRead.current = false;
+        });
+    }
+  }
+
   const showOrder = useCallback(async (id: number) => {
     const ticket = ++detailSequence.current;
     try {
@@ -588,27 +650,14 @@ export function App() {
     },
     [openConfirm],
   );
-  const retryDeletion = useCallback(async (job: DeletionJob) => {
-    setBusy(true);
-    setError("");
-    try {
-      const scope = await api<DeletionScopeValue>(
-        `/accounts/${job.account_id}/deletion-scope`,
-      );
-      setConfirm({
-        text: `重试删除以下 ${scope.targets.length} 个账号`,
-        deletionScope: scope,
-        action: () =>
-          api(`/account-deletions/${job.id}/retry`, "POST", {
-            version: job.version,
-            scope_digest: scope.digest,
-          }),
-      });
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
+  const retryDeletion = useCallback((job: DeletionJob) => {
+    void latestRun.current(
+      () =>
+        api(`/account-deletions/${job.id}/retry`, "POST", {
+          version: job.version,
+        }),
+      "已重新加入删除队列",
+    );
   }, []);
   const cancelDeletion = useCallback((job: DeletionJob) => {
     void latestRun.current(
@@ -641,7 +690,6 @@ export function App() {
       setSettlement({
         ids: [],
         expenseIds: [expenseId],
-        renew: false,
       }),
     [],
   );
@@ -657,13 +705,30 @@ export function App() {
       }),
     [openConfirm],
   );
+  const voidVendorCycle = useCallback(
+    (c: Cycle) => {
+      if (!c.vendor_period_id || c.vendor_period_version == null) return;
+      const periodVersion =
+        allVendorPeriods.find((p) => p.id === c.vendor_period_id)?.version ??
+        c.vendor_period_version;
+      const label = c.vendor_period_name || c.name;
+      openConfirm({
+        text: `作废「${label}」整组结算？待处理删号将取消，已归档空组将自动恢复。`,
+        action: () =>
+          api(`/vendor-periods/${c.vendor_period_id}/void`, "POST", {
+            version: periodVersion,
+          }),
+      });
+    },
+    [allVendorPeriods, openConfirm],
+  );
   const normalizedQuery = query.trim().toLowerCase();
   const selectedSet = useMemo(() => new Set(selected), [selected]);
   const filteredAccounts = useMemo(
     () =>
       (overview?.accounts || []).filter(
         (a) =>
-          !a.deleted &&
+          (!a.deleted || a.cycle?.status === "open") &&
           !a.vendor_id &&
           (isAdmin || a.kind === "paid") &&
           (!normalizedQuery ||
@@ -682,8 +747,8 @@ export function App() {
   );
   const visibleVendorCycleIds = useMemo(
     () =>
-      visibleVendors.flatMap(({ period }) =>
-        period?.members?.map((c) => c.id) || [],
+      visibleVendors.flatMap(
+        ({ period }) => period?.members?.map((c) => c.id) || [],
       ),
     [visibleVendors],
   );
@@ -785,18 +850,10 @@ export function App() {
           <button
             className="icon-button bell"
             aria-label="通知"
-            onClick={() => {
-              setShowInbox(true);
-              if (inbox.unread > 0) {
-                setInbox((prev) => (prev.unread ? { ...prev, unread: 0 } : prev));
-                void api("/inbox/read", "POST").catch(() => {
-                  void latestRefresh.current(false);
-                });
-              }
-            }}
+            onClick={openInbox}
           >
             <Bell size={19} />
-            {inbox.unread > 0 && <span>{Math.min(inbox.unread, 99)}</span>}
+            {unread > 0 && <span>{Math.min(unread, 99)}</span>}
           </button>
         </div>
       </header>
@@ -1013,18 +1070,11 @@ export function App() {
                     selected.length > 0 && (
                       <>
                         <button
-                          className="button"
-                          disabled={!catalog}
-                          onClick={() => beginSettlement(selected, false)}
-                        >
-                          批量结算 ({selected.length})
-                        </button>
-                        <button
                           className="button primary"
                           disabled={!catalog}
-                          onClick={() => beginSettlement(selected, true)}
+                          onClick={() => beginSettlement(selected)}
                         >
-                          批量结算并续费 ({selected.length})
+                          批量结算 ({selected.length})
                         </button>
                         <button
                           type="button"
@@ -1121,11 +1171,13 @@ export function App() {
             {tab === "manage" && manageTab === "cycles" && (
               <ManageCyclesTable
                 cycles={history.cycles}
+                archivedVendorIds={archivedVendorIds}
                 onDetail={showCycle}
                 onManageVendor={handleManageVendor}
                 onEditCycle={handleManageCycleEdit}
                 onSettle={beginSettlement}
                 onVoid={voidCycle}
+                onVoidVendor={voidVendorCycle}
               />
             )}
             {tab === "manage" && manageTab === "deletions" && (
@@ -1154,29 +1206,19 @@ export function App() {
           close={() => setForm(null)}
         />
       )}
-      {form?.upgrade && catalog && (
-        <UpgradeForm
-          account={form.upgrade}
+      {form && !form.expense && !form.newExpense && catalog && (
+        <CycleForm
+          account={form.upgrade || form.account}
+          cycle={form.cycle}
+          upgrade={!!form.upgrade}
           catalog={catalog}
           done={() => {
-            setFilter("all");
+            if (form.upgrade) setFilter("all");
             void saved();
           }}
           close={() => setForm(null)}
         />
       )}
-      {form &&
-        !form.expense &&
-        !form.newExpense &&
-        !form.upgrade &&
-        catalog && (
-          <CycleForm
-            {...form}
-            catalog={catalog}
-            done={saved}
-            close={() => setForm(null)}
-          />
-        )}
       {vendorManager && catalog && (
         <VendorManager
           key={`${vendorManager.id ?? "all"}:${vendorManager.action ?? "manage"}`}
@@ -1207,7 +1249,6 @@ export function App() {
           catalog={catalog}
           done={saved}
           close={() => setSettlement(null)}
-          renewByDefault={settlement.renew}
         />
       )}
       {startCycle && (
@@ -1231,7 +1272,8 @@ export function App() {
       )}
       {showInbox && (
         <InboxDialog
-          items={inbox.items}
+          items={inboxItems}
+          loading={inboxLoading}
           onClose={() => setShowInbox(false)}
           onOpenOrder={(orderId) => void showOrder(orderId)}
         />

@@ -195,8 +195,8 @@ describe("vendor group selection and presentation", () => {
     expect(dom.host!.textContent).not.toContain("¥0.00");
     expect(dom.host!.textContent!.match(/¥123\.45/g)).toHaveLength(1);
 
-    await click(button("结算并续费"));
-    expect(onSettle).toHaveBeenCalledWith([11, 12], true);
+    await click(button("整组结算"));
+    expect(onSettle).toHaveBeenCalledWith([11, 12]);
   });
 });
 

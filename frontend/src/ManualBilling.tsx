@@ -1,7 +1,7 @@
-import ChevronDown from "lucide-react/icons/chevron-down";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown } from "./Icons";
 import { FormError } from "./Forms";
-import { Select } from "./Select";
+import { Select } from "./Modal";
 import { billedMoney, consumption, date, ratePattern } from "./api";
 import type { LocalUnmatched, ManualBasis, ManualSummary } from "./types";
 
@@ -19,6 +19,7 @@ export function canonicalManualBasis(basis?: ManualBasis) {
     ),
   });
 }
+
 export function useManualBilling(initial?: ManualBasis) {
   const [source, setSource] = useState<ManualBasis["source"]>(
     initial?.source || "upstream",
@@ -61,16 +62,18 @@ export function useManualBilling(initial?: ManualBasis) {
     basis,
     valid,
     touched,
+    reset() {
+      touched.current = false;
+      setSource("upstream");
+      setRates({});
+      setSelected([]);
+    },
     sourceChange(next: ManualBasis["source"]) {
       touched.current = true;
       setSource(next);
       setSelected([]);
     },
-    rateChange(
-      id: number,
-      rate: string,
-      dropUsageIds?: number[],
-    ) {
+    rateChange(id: number, rate: string, dropUsageIds?: number[]) {
       touched.current = true;
       setRates((prev) => ({ ...prev, [id]: rate }));
       if (!rate.trim()) {
@@ -83,7 +86,9 @@ export function useManualBilling(initial?: ManualBasis) {
           );
         } else if (
           !dropUsageIds &&
-          initial?.rates.some((r) => r.account_id === id && r.rate.trim() !== "")
+          initial?.rates.some(
+            (r) => r.account_id === id && r.rate.trim() !== "",
+          )
         ) {
           setSelected([]);
         }
@@ -104,6 +109,7 @@ export function useManualBilling(initial?: ManualBasis) {
     },
   };
 }
+
 export function ManualBillingEditor({
   manual,
   accounts,
@@ -122,7 +128,10 @@ export function ManualBillingEditor({
   disabled?: boolean;
 }) {
   const [limit, setLimit] = useState(50);
-  const selectedSet = useMemo(() => new Set(manual.selected), [manual.selected]);
+  const selectedSet = useMemo(
+    () => new Set(manual.selected),
+    [manual.selected],
+  );
   const summaryByAccount = useMemo(
     () => new Map((summary?.accounts || []).map((s) => [s.account_id, s])),
     [summary],
@@ -207,13 +216,7 @@ export function ManualBillingEditor({
           );
         })}
       </div>
-      <p className="field-hint">
-        本地原始消费 × 倍率；留空不补计，填写任一账号倍率即启用补计，0
-        表示不计费。最多六位小数。
-      </p>
-      {!manual.valid && (
-        <FormError error="倍率须为非负数，最多六位小数" />
-      )}
+      {!manual.valid && <FormError error="倍率须为非负数，最多六位小数" />}
       {!!ambiguous.length && (
         <details className="manual-ambiguous">
           <summary>
@@ -221,14 +224,14 @@ export function ManualBillingEditor({
             <ChevronDown size={16} />
           </summary>
           <div className="picker-head">
-            <p className="field-hint">
-              核对后选择；明确匹配的请求不会重复补计。
-            </p>
+            <span className="muted">勾选需纳入补计的请求</span>
             <div className="picker-actions">
               <button
                 type="button"
                 className="text-button"
-                disabled={disabled || !selectableIds.length || allAmbiguousSelected}
+                disabled={
+                  disabled || !selectableIds.length || allAmbiguousSelected
+                }
                 onClick={() => {
                   manual.setSelectedIds([...manual.selected, ...selectableIds]);
                   changed();
@@ -249,9 +252,6 @@ export function ManualBillingEditor({
               </button>
             </div>
           </div>
-          <p className="field-hint">
-            歧义费用可能已包含在上游总额中，勾选前请核对，系统不能自动去重。
-          </p>
           {ambiguous.slice(0, limit).map((r) => (
             <label className="checkline manual-request" key={r.usage_id}>
               <input

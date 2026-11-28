@@ -308,32 +308,67 @@ afterEach(() => {
 });
 
 describe("App account visibility", () => {
-  it("filters removed accounts and clears their selection and edit window", async () => {
-    const setup = setupFetch();
+  it("filters removed unconfigured/free accounts and closes their config window while retaining open-cycle deleted accounts for settlement", async () => {
+    const unconfiguredRemoved = summarizedAccount(1, "Removed unconfigured", "unconfigured", { profile_version: null });
+    const setup = setupFetch({
+      initialOverview: { ...overview, accounts: [unconfiguredRemoved, account(activeCycle)] },
+      initialCatalog: catalogFor([unconfiguredRemoved, account(activeCycle)]),
+      initialState: stateSnapshot([
+        { id: 1, name: "Removed unconfigured" },
+        { id: 2, name: "Active account" },
+      ]),
+    });
     await renderApp();
     await flush();
 
-    const row = rowFor("Removed account");
-    const selection = row.querySelector<HTMLInputElement>('input[aria-label="选择 Removed account"]');
-    if (!selection) throw new Error("account selection checkbox not found");
-    await act(async () => {
-      selection.click();
-      await Promise.resolve();
-    });
-    expect(dom.host!.textContent).toContain("结算 (1)");
-
-    await click(buttonIn(row, "修改成本"));
-    expect(dom.host!.textContent).toContain("修改周期成本");
+    const row = rowFor("Removed unconfigured");
+    await click(buttonIn(row, "配置"));
+    expect(dom.host!.textContent).toContain("配置账号");
 
     await removeAccount(setup);
-    expect(dom.host!.textContent).not.toContain("Removed account");
-    expect(dom.host!.textContent).not.toContain("修改周期成本");
-    expect(dom.host!.textContent).not.toContain("结算 (1)");
+    expect(dom.host!.textContent).not.toContain("Removed unconfigured");
+    expect(dom.host!.textContent).not.toContain("配置账号");
     expect(dom.host!.textContent).toContain("账号已删除，请选择其他账号");
   });
 
-  it("closes an open settlement window after deletion while keeping financial history visible", async () => {
+  it("retains open-cycle deleted accounts without force-closing an open settlement window, and supports archived-group void in history", async () => {
+    const archivedGroupCycle = cycle({
+      id: 505,
+      account_id: 1,
+      name: "Archived Group Member",
+      status: "settled",
+      end: "2026-10-01T00:00:00Z",
+      settlement_id: 88,
+      vendor_id: 31,
+      vendor_period_id: 41,
+      vendor_period_version: 6,
+      vendor_period_name: "Archived Pool",
+    });
     const setup = setupFetch();
+    const baseImpl = setup.fetcher.getMockImplementation()!;
+    setup.fetcher.mockImplementation(async (input, init) => {
+      const path = String(input);
+      if (path.endsWith("/vendors")) {
+        return response({
+          vendors: [{
+            id: 31,
+            name: "Archived Pool",
+            cost_fen: 6000,
+            creditor_id: 9,
+            version: 2,
+            archived_at: "2026-10-01T00:00:00Z",
+            periods: [{ id: 41, vendor_id: 31, name: "Archived Pool", cost_fen: 6000, creditor_id: 9, start: "2026-09-01T00:00:00Z", end: "2026-10-01T00:00:00Z", start_confirmed: true, version: 6, status: "settled", members: [archivedGroupCycle] }],
+          }],
+        });
+      }
+      if (path.endsWith("/history")) {
+        return response({ cycles: [archivedGroupCycle, activeCycle] });
+      }
+      if (path.endsWith("/vendor-periods/41/void") && init?.method === "POST") {
+        return response({ ok: true });
+      }
+      return baseImpl(input, init);
+    });
     await renderApp();
     await flush();
 
@@ -343,12 +378,25 @@ describe("App account visibility", () => {
     expect(dom.host!.textContent).toContain("结算预览 · 1 项");
 
     await removeAccount(setup);
-    expect(dom.host!.textContent).not.toContain("结算预览 · 1 项");
-    expect(dom.host!.textContent).toContain("账号已删除，结算窗口已关闭");
+    expect(dom.host!.textContent).toContain("结算预览 · 1 项");
+    expect(dom.host!.textContent).toContain("主站已删除");
 
+    await click(dom.host!.querySelector<HTMLButtonElement>('dialog[open] button[aria-label="关闭"]')!);
     await click(topButton("我的账单"));
     await flush();
     expect(dom.host!.textContent).toContain("Removed account historical bill");
+
+    await click(topButton("管理"));
+    await flush();
+    const archivedRow = rowFor("Archived Group Member");
+    expect(archivedRow.textContent).not.toContain("整组管理");
+    await click(buttonIn(archivedRow, "整组作废"));
+    const confirmDialog = dom.host!.querySelector<HTMLDialogElement>("dialog[open]")!;
+    expect(confirmDialog.textContent).toContain("Archived Pool");
+    await click(buttonIn(confirmDialog, "确认"));
+    await flush();
+    const voidCall = setup.fetcher.mock.calls.find(([input]) => String(input).endsWith("/vendor-periods/41/void"));
+    expect(JSON.parse(String(voidCall?.[1]?.body))).toEqual({ version: 6 });
   });
 
   it("shows the full account roster to admins and exposes batch settlement only for paid-cycle selection", async () => {
@@ -587,7 +635,7 @@ describe("App account visibility", () => {
     });
     expect(selectAll.checked).toBe(true);
     expect(dom.host!.textContent).toContain("批量结算 (2)");
-    expect(dom.host!.textContent).toContain("批量结算并续费 (2)");
+    expect(dom.host!.textContent).not.toContain("批量结算并续费");
 
     const filterSelect = dom.host!.querySelector<HTMLSelectElement>(
       'select[aria-label="状态筛选"]',
@@ -596,7 +644,7 @@ describe("App account visibility", () => {
       filterSelect.value = "open";
       filterSelect.dispatchEvent(new Event("change", { bubbles: true }));
     });
-    expect(dom.host!.textContent).toContain("批量结算并续费 (2)");
+    expect(dom.host!.textContent).toContain("批量结算 (2)");
 
     await click(topButton("清空"));
     expect(dom.host!.textContent).not.toContain("批量结算 (");
@@ -823,7 +871,10 @@ describe("App account visibility", () => {
       }
       if (path.endsWith("/overview")) {
         overviewCalls += 1;
-        return response(overviewFor(accounts));
+        return response({
+          ...overviewFor(accounts),
+          unread_count: inboxReadPosts > 0 ? 0 : 2,
+        });
       }
       if (path.endsWith("/catalog")) {
         catalogCalls += 1;
@@ -882,12 +933,14 @@ describe("App account visibility", () => {
       'button[aria-label="通知"]',
     )!;
     expect(bell.querySelector("span")?.textContent).toBe("2");
+    expect(inboxCalls).toBe(0);
     const overviewBeforeBell = overviewCalls;
 
     await click(bell);
-    // While POST /inbox/read is still in flight: badge is optimistically cleared,
-    // selected checkbox remains checked, toolbar actions are not locked by busy, and /overview is not re-fetched.
+    // Opening the bell lazily fetches /inbox, optimistically clears the badge,
+    // preserves checked accounts, and does not re-fetch /overview.
     expect(bell.querySelector("span")).toBeNull();
+    expect(inboxCalls).toBe(1);
     expect(inboxReadPosts).toBe(1);
     expect(paidCheckbox.checked).toBe(true);
     expect(batchBtn()?.disabled).toBe(false);
@@ -925,7 +978,7 @@ describe("App account visibility", () => {
     await flush();
     expect(overviewCalls).toBe(beforeIdleTick.overviewCalls + 1);
     expect(expenseCalls).toBe(beforeIdleTick.expenseCalls + 1);
-    expect(inboxCalls).toBe(beforeIdleTick.inboxCalls + 1);
+    expect(inboxCalls).toBe(beforeIdleTick.inboxCalls);
     expect(catalogCalls).toBe(beforeIdleTick.catalogCalls);
     expect(vendorCalls).toBe(beforeIdleTick.vendorCalls);
   });
