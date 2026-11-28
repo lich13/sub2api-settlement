@@ -21,7 +21,7 @@ docker compose run --rm --no-deps settlement /app/settlement migrate --check
 
 ## v0.14.0：沿用 schema 9 与流程收敛
 
-本版继续沿用 SQLite schema 9（`LATEST = 9`），迁移 1–9 校验值与表结构零变更，升级无需执行数据库迁移，也不重写任何历史订单、分摊快照或对冲记录。
+本版继续沿用 SQLite schema 9（`LATEST = 9`），迁移 1–9 校验值与表结构零变更，无新增版本化数据库迁移，也不重写任何历史订单、分摊快照或对冲记录。首次启动 `v0.14.0` 时，服务会在绑定 HTTP 端口前于写事务内幂等删除 3 个冗余旧索引（`usage_account_time`、`rust_stage_root`、`usage_root_time`）并补建缺失的二级索引；大账本首次启动需预留短暂建索引时间与临时排序空间，后续重启自动跳过。
 
 - 账号组支持在已确认共同起点且无数据覆盖缺口时直接按本地消费比例（`local_consumption`）实时预览与出单；已有上游 CSV 或手动补计依据保持完全兼容。
 - 出单后删除收敛为一步提交 `delete_cycle_ids`，同时兼容旧请求体中的 `delete_scopes` 及已落盘的 `rust_deletion_scopes` 记录；空账号组自动归档与整组作废解归档均在现有表字段内完成。

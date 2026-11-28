@@ -92,6 +92,14 @@ export const ManageCyclesTable = memo(function ManageCyclesTable({
                           整组管理
                         </button>
                       )}
+                      {c.status === "open" && (
+                        <button
+                          className="text-button primary-text"
+                          onClick={() => onSettle([c.id])}
+                        >
+                          整组结算
+                        </button>
+                      )}
                       {c.status === "settled" &&
                         c.vendor_period_version != null &&
                         onVoidVendor && (

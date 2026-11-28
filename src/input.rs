@@ -540,6 +540,64 @@ pub fn normalize(kind: &str, mut v: Value) -> Result<Value> {
     Ok(v)
 }
 
+pub fn legacy_signature_matches(
+    stored: &str,
+    action: &str,
+    payload: &Value,
+    raw: Option<&Value>,
+) -> bool {
+    let Some(obj) = payload.as_object() else {
+        return false;
+    };
+    if !obj.contains_key("start") && !obj.contains_key("end") {
+        return false;
+    }
+    if let Some(raw_obj) = raw.and_then(Value::as_object) {
+        let mut candidate = payload.clone();
+        let mut ok = true;
+        for key in ["start", "end"] {
+            if candidate.get(key).is_some_and(Value::is_string) {
+                let source = raw_obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| text(&candidate, key));
+                if let Some(legacy) = time::legacy_datetime(source) {
+                    candidate[key] = json!(legacy);
+                } else {
+                    ok = false;
+                }
+            }
+        }
+        if ok && crate::json::digest(&json!([action, candidate])) == stored {
+            return true;
+        }
+    }
+    for use_local_offset in [false, true] {
+        let mut candidate = payload.clone();
+        let mut changed = false;
+        for key in ["start", "end"] {
+            if candidate.get(key).is_some_and(Value::is_string) {
+                let current = text(&candidate, key);
+                let legacy = if use_local_offset {
+                    time::parse(current)
+                        .ok()
+                        .map(|d| time::format_legacy_offset(d.to_offset(time::LOCAL_OFFSET)))
+                } else {
+                    time::legacy_datetime(current)
+                };
+                if let Some(legacy) = legacy {
+                    candidate[key] = json!(legacy);
+                    changed = true;
+                }
+            }
+        }
+        if changed && crate::json::digest(&json!([action, candidate])) == stored {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn query_choices(
     query: &std::collections::BTreeMap<String, String>,
     fields: &[(&str, &[&str])],
@@ -646,5 +704,79 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn legacy_signature_matches_pre_upgrade_datetime_formats_and_rejects_mismatches() {
+        let raw = json!({
+            "account_id": 100,
+            "name": "Cross-upgrade cycle",
+            "cost": "10.00",
+            "creditor_id": 2,
+            "start": "2026-01-01T08:00:00+08:00",
+            "start_mode": "exact",
+        });
+        let legacy_payload = json!({
+            "account_id": 100,
+            "name": "Cross-upgrade cycle",
+            "cost": "10.00",
+            "creditor_id": 2,
+            "start": "2026-01-01T08:00:00+08:00",
+            "start_mode": "exact",
+            "cost_kind": "exact",
+        });
+        let stored_sig = crate::json::digest(&json!(["create", legacy_payload]));
+        let normalized = normalize("create", raw.clone()).unwrap();
+        assert_eq!(normalized["start"], "2026-01-01T00:00:00.000000+00:00");
+        assert!(legacy_signature_matches(
+            &stored_sig,
+            "create",
+            &normalized,
+            Some(&raw)
+        ));
+        assert!(legacy_signature_matches(
+            &stored_sig,
+            "create",
+            &normalized,
+            None
+        ));
+
+        // Arbitrary non-+08:00 offset preserved via raw HTTP body
+        let raw_ny = json!({
+            "version": 1,
+            "start": "2025-12-31T19:00:00.125-05:00",
+            "method": "provided_time",
+        });
+        let legacy_ny = json!({
+            "version": 1,
+            "start": "2025-12-31T19:00:00.125000-05:00",
+            "method": "provided_time",
+            "source_usage_id": null,
+        });
+        let sig_ny = crate::json::digest(&json!(["start-confirm:7", legacy_ny]));
+        let norm_ny = normalize("start-confirm", raw_ny.clone()).unwrap();
+        assert!(legacy_signature_matches(
+            &sig_ny,
+            "start-confirm:7",
+            &norm_ny,
+            Some(&raw_ny)
+        ));
+
+        // Different instant or different amount must never match
+        let raw_shifted = json!({
+            "account_id": 100,
+            "name": "Cross-upgrade cycle",
+            "cost": "10.00",
+            "creditor_id": 2,
+            "start": "2026-01-01T08:00:01+08:00",
+            "start_mode": "exact",
+        });
+        let norm_shifted = normalize("create", raw_shifted.clone()).unwrap();
+        assert!(!legacy_signature_matches(
+            &stored_sig,
+            "create",
+            &norm_shifted,
+            Some(&raw_shifted)
+        ));
     }
 }

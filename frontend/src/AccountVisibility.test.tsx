@@ -982,4 +982,165 @@ describe("App account visibility", () => {
     expect(catalogCalls).toBe(beforeIdleTick.catalogCalls);
     expect(vendorCalls).toBe(beforeIdleTick.vendorCalls);
   });
+
+  it("exposes 整组结算 in ManageCyclesTable for open cycles of an archived vendor group and settles the whole period", async () => {
+    const p1MemberA = cycle({
+      id: 41,
+      account_id: 201,
+      name: "Archived A",
+      vendor_id: 9,
+      vendor_period_id: 901,
+      vendor_period_name: "Archived Group",
+      vendor_period_version: 2,
+      status: "open",
+      end: "2026-09-15T00:00:00Z",
+    });
+    const p1MemberB = cycle({
+      id: 42,
+      account_id: 202,
+      name: "Archived B",
+      vendor_id: 9,
+      vendor_period_id: 901,
+      vendor_period_name: "Archived Group",
+      vendor_period_version: 2,
+      status: "open",
+      end: "2026-09-15T00:00:00Z",
+    });
+    const p2MemberA = cycle({
+      id: 51,
+      account_id: 201,
+      name: "Archived A",
+      vendor_id: 9,
+      vendor_period_id: 902,
+      vendor_period_name: "Archived Group",
+      vendor_period_version: 1,
+      status: "settled",
+      settlement_id: 801,
+      start: "2026-09-15T00:00:00Z",
+      end: "2026-09-30T00:00:00Z",
+    });
+    let previewedIds: number[] = [];
+    let settledBody: Record<string, unknown> | null = null;
+    const setup = setupFetch();
+    const baseImpl = setup.fetcher.getMockImplementation()!;
+    setup.fetcher.mockImplementation(async (input, init) => {
+      const path = String(input);
+      if (path.endsWith("/vendors")) {
+        return response({
+          account_revision: "2026-10-01T00:00:00.000Z",
+          vendors: [
+            {
+              id: 9,
+              name: "Archived Group",
+              cost_fen: 6_000,
+              creditor_id: 9,
+              version: 3,
+              archived_at: "2026-10-01T00:00:00Z",
+              current_members: [],
+              periods: [
+                {
+                  id: 902,
+                  vendor_id: 9,
+                  name: "Archived Group",
+                  cost_fen: 6_000,
+                  creditor_id: 9,
+                  start: "2026-09-15T00:00:00Z",
+                  end: "2026-09-30T00:00:00Z",
+                  status: "settled",
+                  version: 1,
+                  members: [p2MemberA],
+                },
+                {
+                  id: 901,
+                  vendor_id: 9,
+                  name: "Archived Group",
+                  cost_fen: 6_000,
+                  creditor_id: 9,
+                  start: "2026-09-01T00:00:00Z",
+                  end: "2026-09-15T00:00:00Z",
+                  status: "open",
+                  version: 2,
+                  start_confirmed: true,
+                  members: [p1MemberA, p1MemberB],
+                },
+              ],
+            },
+          ],
+        });
+      }
+      if (path.endsWith("/history")) {
+        return response({
+          account_revision: "2026-10-01T00:00:00.000Z",
+          cycles: [p2MemberA, p1MemberA, p1MemberB],
+        });
+      }
+      if (path.endsWith("/previews")) {
+        const body = JSON.parse(String(init?.body));
+        previewedIds = body.ids;
+        const vp = {
+          id: 901,
+          vendor_id: 9,
+          name: "Archived Group",
+          cost_fen: 6_000,
+          creditor_id: 9,
+          start: "2026-09-01T00:00:00Z",
+          end: "2026-09-15T00:00:00Z",
+          status: "open",
+          version: 2,
+          start_confirmed: true,
+        };
+        return response({
+          id: "archived-open-preview",
+          expires_at: new Date(Date.now() + 120_000).toISOString(),
+          expenses: [],
+          cycles: [
+            {
+              cycle: { ...p1MemberA, cost_fen: 3_000 },
+              vendor_period: vp,
+              end: "2026-09-15T00:00:00Z",
+              total_consumption: "10.00",
+              allocations: [],
+              record_count: 1,
+              can_settle: true,
+            },
+            {
+              cycle: { ...p1MemberB, cost_fen: 3_000 },
+              vendor_period: vp,
+              end: "2026-09-15T00:00:00Z",
+              total_consumption: "10.00",
+              allocations: [],
+              record_count: 1,
+              can_settle: true,
+            },
+          ],
+        });
+      }
+      if (path.endsWith("/settlements") && init?.method === "POST") {
+        settledBody = JSON.parse(String(init?.body));
+        return response({ settlements: [{ cycle_id: 41, settlement_id: 901 }] });
+      }
+      return baseImpl(input, init);
+    });
+
+    await renderApp();
+    await flush();
+    await click(topButton("管理"));
+    await flush();
+
+    const openRow = rowFor("Archived B");
+    expect(openRow.textContent).not.toContain("整组管理");
+    await click(buttonIn(openRow, "整组结算"));
+    await flush();
+
+    expect(previewedIds).toEqual([41, 42]);
+    const dialog = dom.host!.querySelector<HTMLElement>("dialog[open]")!;
+    expect(dialog.textContent).not.toContain("结算后整组续费");
+    await click(buttonIn(dialog, "确认结算"));
+    await flush();
+    expect(settledBody).toMatchObject({
+      preview_id: "archived-open-preview",
+      renewals: [],
+      vendor_renewals: [],
+    });
+  });
 });

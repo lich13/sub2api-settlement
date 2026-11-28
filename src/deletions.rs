@@ -297,18 +297,49 @@ impl App {
         if !state["error"].is_null() {
             return "unknown";
         }
+        let recorded_targets = {
+            let Ok(mut conn) = self.service.store.conn().await else {
+                return "unknown";
+            };
+            let Ok(saved) = store::optional(
+                &mut conn,
+                "SELECT snapshot FROM rust_deletion_scopes WHERE deletion_id=?",
+                &[job["id"].clone()],
+            )
+            .await
+            else {
+                return "unknown";
+            };
+            match saved {
+                Some(row) => {
+                    let Ok(parsed) = serde_json::from_str::<Value>(text(&row, "snapshot")) else {
+                        return "unknown";
+                    };
+                    parsed["targets"].as_array().cloned().unwrap_or_default()
+                }
+                None => Vec::new(),
+            }
+        };
         let snapshot = self.service.inventory.state.read().await;
         let aid = int(job, "account_id");
         let root = snapshot.rows.get(&aid);
+        if root.is_some_and(|a| {
+            a["created_at"] != job["account_created_at"] || int(a, "root_id") != aid
+        }) {
+            return "changed";
+        }
         let has_children = snapshot
             .rows
             .values()
             .any(|a| int(a, "root_id") == aid && !flag(a, "deleted"));
-        if root.is_none_or(|a| flag(a, "deleted")) && !has_children {
+        let has_recorded_targets = recorded_targets.iter().any(|t| {
+            snapshot
+                .rows
+                .get(&int(t, "id"))
+                .is_some_and(|a| !flag(a, "deleted") && a["created_at"] == t["created_at"])
+        });
+        if root.is_none_or(|a| flag(a, "deleted")) && !has_children && !has_recorded_targets {
             return "deleted";
-        }
-        if root.is_some_and(|a| a["created_at"] != job["account_created_at"]) {
-            return "changed";
         }
         "present"
     }
@@ -416,6 +447,23 @@ impl App {
             }
         }
         {
+            let current_scope = {
+                let state = self.service.inventory.state.read().await;
+                scope(
+                    int(&job, "account_id"),
+                    state.rows.values().cloned().collect(),
+                )
+            };
+            let Ok(current_scope) = current_scope else {
+                return self
+                    .settle_deletion_state(
+                        &job,
+                        &["queued"],
+                        "failed",
+                        Some("账号身份已变化，未执行删除"),
+                    )
+                    .await;
+            };
             let mut db = self.service.store.write().await?;
             let changed = exec(
                 &mut db,
@@ -424,6 +472,18 @@ impl App {
             )
             .await?
             .rows_affected();
+            if changed != 0 {
+                exec(
+                    &mut db,
+                    "INSERT INTO rust_deletion_scopes(deletion_id,digest,snapshot) VALUES(?,?,?) ON CONFLICT(deletion_id) DO NOTHING",
+                    &[
+                        json!(jid),
+                        current_scope["digest"].clone(),
+                        json!(dumps(&current_scope)),
+                    ],
+                )
+                .await?;
+            }
             db.commit().await?;
             if changed == 0 {
                 return Ok(());
@@ -442,6 +502,15 @@ impl App {
                         &["running"],
                         "verify",
                         Some("删除结果待核验，请勿重复结算"),
+                    )
+                    .await
+                }
+                "changed" => {
+                    self.settle_deletion_state(
+                        &job,
+                        &["running"],
+                        "failed",
+                        Some(error.unwrap_or("账号身份已变化，未执行删除")),
                     )
                     .await
                 }

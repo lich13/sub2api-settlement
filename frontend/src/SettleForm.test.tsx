@@ -1069,4 +1069,111 @@ describe("SettleForm preview integration", () => {
     });
     expect(vendorPanel.querySelector(".start-confirm")).toBeNull();
   });
+
+  it("propagates account_deleted for independent cycles from /previews and live cycle props and excludes deleted accounts from renewals", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-10-15T00:00:00.000Z"));
+    let settlePayload: Record<string, unknown> | null = null;
+    const liveCycle = cycle({ id: 7, account_id: 1 });
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      const path = String(input);
+      if (path.endsWith("/previews")) {
+        return response(preview({ ...liveCycle, account_deleted: 0 }, "ind-del-preview"));
+      }
+      if (path.endsWith("/settlements")) {
+        settlePayload = JSON.parse(String(init?.body));
+        return response({ settlements: [{ cycle_id: 7, settlement_id: 91 }] });
+      }
+      return response({});
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    const props = formProps({ ids: [7], cycles: [liveCycle], renewByDefault: true });
+    await render(<SettleForm {...props} />);
+    await advance(0);
+    expect(dom.host!.textContent).toContain("结算后续期");
+    expect(inputForLabel("新周期成本（元）").value).toBe("50.00");
+
+    // 5s live accountState marks the open cycle's account as deleted while the preview is still fresh.
+    await render(<SettleForm {...props} cycles={[{ ...liveCycle, account_deleted: true }]} />);
+    expect(dom.host!.textContent).toContain("主站已删除");
+    expect(dom.host!.textContent).not.toContain("结算后续期");
+    expect(dom.host!.textContent).not.toContain("新周期成本（元）");
+
+    await click(button("确认结算"));
+    await advance(0);
+    expect(settlePayload).toMatchObject({
+      preview_id: "ind-del-preview",
+      renewals: [],
+    });
+  });
+
+  it("clears stale single-account bill preview on 404/409 confirm failure and re-runs explicit preview button clicks without editing inputs", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-10-15T00:00:00.000Z"));
+    let billPreviewCount = 0;
+    let confirmCount = 0;
+    const fetcher = vi.fn<typeof fetch>(async input => {
+      const path = String(input);
+      if (path.endsWith("/previews")) {
+        return response(preview(cycle({ id: 7, cost_source: "upstream_bill", bill_import_id: 12 }), "sp-1"));
+      }
+      if (path.endsWith("/bill-previews")) {
+        billPreviewCount += 1;
+        return response({
+          allocation_mode: "proportional",
+          id: `bp-${billPreviewCount}`,
+          cost_fen: 5_000,
+          billable_cost_fen: 5_000,
+          total: "50.00",
+          matched_amount: "50.00",
+          unmatched_amount: "0",
+          matched_count: 1,
+          unmatched_count: 0,
+          outside_count: 0,
+          outside_amount: "0",
+          local_unmatched_count: 0,
+          record_count: 1,
+          file_name: "usage.csv",
+          end: "2026-10-15T00:00:00Z",
+          version: 1,
+          allocations: [],
+          can_confirm: true,
+        });
+      }
+      if (path.endsWith("/bill-confirm")) {
+        confirmCount += 1;
+        if (confirmCount === 1) {
+          return response({ detail: "账单预览已过期" }, 409);
+        }
+        return response({ id: 7, version: 2, bill_import_id: 12 });
+      }
+      return response({});
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    await render(
+      <SettleForm
+        {...formProps({
+          ids: [7],
+          cycles: [cycle({ id: 7, cost_source: "upstream_bill", bill_import_id: 12 })],
+        })}
+      />,
+    );
+    await advance(0);
+
+    await click(button("沿用已导入账单"));
+    expect(billPreviewCount).toBe(1);
+    await click(button("沿用已导入账单"));
+    expect(billPreviewCount).toBe(2);
+
+    await click(button("确认替换成本"));
+    expect(dom.host!.textContent).toContain("账单预览已过期");
+    expect(dom.host!.textContent).not.toContain("确认替换成本");
+
+    await click(button("沿用已导入账单"));
+    expect(billPreviewCount).toBe(3);
+    await click(button("确认替换成本"));
+    expect(confirmCount).toBe(2);
+  });
 });

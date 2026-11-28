@@ -11,7 +11,7 @@
 ### 架构减法与性能减负
 
 - 深度清理历史冗余层：移除 8 份仅用于旧静态比对的碎片 `*_schema.sql`、已退役的 `reset-estimated` 离线维护子命令、单测专用 `service/manual_basis.rs` 死模块、直通空壳 `service/presentation.rs`、孤立夹具及前端 `DeletionScope.tsx` / `Select.tsx` 独立包装，以 16 个内联线性矢量图标（`Icons.tsx`）替换 `lucide-react` 外部依赖，收口共享 HTTP 测试夹具并合并升级付费表单。
-- 后端内存、同步与存储热路径减负：在内存中缓存同步健康态并在无变更空闲周期按 30 分钟节流 `meta` 落盘；10 分钟增量同步改为仅对比窗口实变行，每日指纹对账改为流式暂存对账单并按差量执行 `rust_usage_fingerprints` 的 `UPSERT / DELETE`；以 `INSERT INTO settlement_usage ... SELECT` 消除出单时的全周期用量拉回内存，将账号组账单预览载荷改为借用序列化并流式写出 `audit_csv`，对结算预览表实施过期与每操作人上限裁剪；收敛热路径二级索引、`Store::conn()` 连接获取与迁移快速校验，为最大余数分摊与 `Decimal::add_str` 增加整数／`u128` 快路径，将写并发限流改为 5 秒排队 `Semaphore`，以轻量 `TcpStream` 实现容器 `healthcheck`、移除冗余依赖并开启 Release 全量 `LTO` 与符号剥离。
+- 后端内存、同步与存储热路径减负：在内存中缓存同步健康态并在无变更空闲周期按 30 分钟节流 `meta` 落盘；10 分钟增量同步改为仅对比窗口实变行，每日指纹对账改为流式暂存对账单并按差量执行 `rust_usage_fingerprints` 的 `UPSERT / DELETE`；以 `INSERT INTO settlement_usage ... SELECT` 消除出单时的全周期用量拉回内存，将账号组账单预览载荷改为借用序列化，导出 `audit_csv` 时直接写出原始 `payload` JSON 文本免除逐行反序列化，对结算预览表（`previews`）清理过期记录并对账单预览表按操作人实施条数上限裁剪；收敛热路径二级索引、`Store::conn()` 连接获取与迁移快速校验，为最大余数分摊与 `Decimal::add_str` 增加整数／`u128` 快路径，将写并发限流改为 5 秒排队 `Semaphore`，以轻量 `TcpStream` 实现容器 `healthcheck`、移除冗余依赖并开启 Release 全量 `LTO` 与符号剥离。
 
 ### 前端交互与视觉精修
 

@@ -1644,3 +1644,239 @@ async fn mixed_batch_settlement_combines_local_and_bill_groups_standalone_cycle_
         "settled"
     );
 }
+
+#[tokio::test]
+async fn delete_cycle_ids_rejects_concurrent_open_cycle_and_void_vendor_skips_recycled_or_reparented_accounts()
+ {
+    use axum::http::StatusCode;
+    let web = support::http::HttpHarness::new().await;
+    let admin_session = web.login("fixture-admin-token", 1).await;
+
+    // 1. Item 3: Create vendor group [100, 200], settle Period 1 and renew into Period 2 (`status = 'open'`).
+    let (create_status, vendor) = web
+        .post(
+            &admin_session,
+            "/vendors",
+            &json!({
+                "name": "Concurrent open guard group",
+                "cost": "6.00",
+                "creditor_id": 2,
+                "account_ids": [100, 200],
+                "start": START,
+                "start_mode": "exact"
+            }),
+            "open-guard-create",
+        )
+        .await;
+    assert_eq!(create_status, StatusCode::OK);
+    let vendor_id = vendor["id"].as_i64().unwrap();
+    let p1_id = vendor["period"]["id"].as_i64().unwrap();
+    let p1_cycles: Vec<i64> = web
+        .rows("cycles")
+        .await
+        .into_iter()
+        .filter(|c| c["vendor_period_id"] == p1_id)
+        .map(|c| c["id"].as_i64().unwrap())
+        .collect();
+    let (_, p1_preview) = web
+        .post(
+            &admin_session,
+            "/previews",
+            &json!({"ids": p1_cycles, "end": END}),
+            "open-guard-p1-preview",
+        )
+        .await;
+    let (p1_settle_status, _) = web
+        .post(
+            &admin_session,
+            "/settlements",
+            &json!({
+                "preview_id": p1_preview["id"],
+                "renewals": [],
+                "vendor_renewals": [{
+                    "period_id": p1_id,
+                    "version": vendor["period"]["version"],
+                    "cost": "6.00",
+                    "creditor_id": 2
+                }]
+            }),
+            "open-guard-p1-settle",
+        )
+        .await;
+    assert_eq!(p1_settle_status, StatusCode::OK);
+
+    // Void Period 1 while Period 2 is still `open`.
+    let p1_settled_ver = web
+        .rows("vendor_periods")
+        .await
+        .into_iter()
+        .find(|p| p["id"] == p1_id)
+        .unwrap()["version"]
+        .as_i64()
+        .unwrap();
+    let (void_p1_status, _) = web
+        .post(
+            &admin_session,
+            &format!("/vendor-periods/{p1_id}/void"),
+            &json!({"version": p1_settled_ver}),
+            "open-guard-p1-void",
+        )
+        .await;
+    assert_eq!(void_p1_status, StatusCode::OK);
+
+    // Re-settling Period 1 with `delete_cycle_ids` while Period 2 is `open` MUST 409 without unbinding `profiles`!
+    let (_, p1_repreview) = web
+        .post(
+            &admin_session,
+            "/previews",
+            &json!({"ids": p1_cycles, "end": END}),
+            "open-guard-p1-repreview",
+        )
+        .await;
+    let (conflict_status, conflict_body) = web
+        .post(
+            &admin_session,
+            "/settlements",
+            &json!({
+                "preview_id": p1_repreview["id"],
+                "renewals": [],
+                "delete_cycle_ids": [p1_cycles[0]]
+            }),
+            "open-guard-p1-delete-conflict",
+        )
+        .await;
+    assert_eq!(
+        conflict_status,
+        StatusCode::CONFLICT,
+        "delete_cycle_ids must 409 when another open cycle exists: {conflict_body}"
+    );
+    assert_eq!(
+        web.rows("profiles")
+            .await
+            .into_iter()
+            .filter(|p| p["vendor_id"] == vendor_id)
+            .count(),
+        2,
+        "profiles must remain intact after 409 rollback"
+    );
+    assert!(web.rows("account_deletions").await.is_empty());
+
+    // Re-settling Period 1 WITHOUT `delete_cycle_ids` succeeds cleanly.
+    let (ok_resettle_status, _) = web
+        .post(
+            &admin_session,
+            "/settlements",
+            &json!({
+                "preview_id": p1_repreview["id"],
+                "renewals": []
+            }),
+            "open-guard-p1-resettle-ok",
+        )
+        .await;
+    assert_eq!(ok_resettle_status, StatusCode::OK);
+
+    // 2. Item 4: Create a second group [300, 500], settle with full `delete_cycle_ids` (auto-archives group),
+    // then simulate account 300 replaced by a recycled-ID account (new `created_at`) and account 500 reparented
+    // into a shadow child (`parent_account_id = 400`). Voiding the group must NOT bind either into `profiles`!
+    let (g2_status, vendor2) = web
+        .post(
+            &admin_session,
+            "/vendors",
+            &json!({
+                "name": "Recycled ID void guard group",
+                "cost": "4.00",
+                "creditor_id": 2,
+                "account_ids": [300, 500],
+                "start": START,
+                "start_mode": "exact"
+            }),
+            "recycled-guard-create",
+        )
+        .await;
+    assert_eq!(g2_status, StatusCode::OK);
+    let vendor2_id = vendor2["id"].as_i64().unwrap();
+    let p2_id = vendor2["period"]["id"].as_i64().unwrap();
+    let g2_cycles: Vec<i64> = web
+        .rows("cycles")
+        .await
+        .into_iter()
+        .filter(|c| c["vendor_period_id"] == p2_id)
+        .map(|c| c["id"].as_i64().unwrap())
+        .collect();
+    let (_, g2_preview) = web
+        .post(
+            &admin_session,
+            "/previews",
+            &json!({"ids": g2_cycles, "end": END}),
+            "recycled-guard-preview",
+        )
+        .await;
+    let (g2_settle_status, _) = web
+        .post(
+            &admin_session,
+            "/settlements",
+            &json!({
+                "preview_id": g2_preview["id"],
+                "renewals": [],
+                "delete_cycle_ids": g2_cycles
+            }),
+            "recycled-guard-settle",
+        )
+        .await;
+    assert_eq!(g2_settle_status, StatusCode::OK);
+
+    let mut source: Value =
+        serde_json::from_slice(&std::fs::read(&web.fixture_path).unwrap()).unwrap();
+    for a in source["accounts"].as_array_mut().unwrap() {
+        if a["id"] == 300 {
+            a["created_at"] = json!("2026-06-01T00:00:00+00:00");
+            a["name"] = json!("Recycled Replacement 300");
+        } else if a["id"] == 500 {
+            a["parent_account_id"] = json!(400);
+        }
+    }
+    web.write_source(&source);
+    web.app.service.sync(true).await.unwrap();
+    {
+        let mut db = web.app.service.store.write().await.unwrap();
+        sqlx::query(
+            "UPDATE accounts SET created_at='2026-06-01T00:00:00.000000+00:00' WHERE id=300",
+        )
+        .execute(&mut *db)
+        .await
+        .unwrap();
+        db.commit().await.unwrap();
+    }
+
+    let p2_settled_ver = web
+        .rows("vendor_periods")
+        .await
+        .into_iter()
+        .find(|p| p["id"] == p2_id)
+        .unwrap()["version"]
+        .as_i64()
+        .unwrap();
+    let (void2_status, void2_body) = web
+        .post(
+            &admin_session,
+            &format!("/vendor-periods/{p2_id}/void"),
+            &json!({"version": p2_settled_ver}),
+            "recycled-guard-void",
+        )
+        .await;
+    assert_eq!(
+        void2_status,
+        StatusCode::OK,
+        "void-vendor succeeds cleanly: {void2_body}"
+    );
+    let vendor2_profiles: Vec<Value> = web
+        .rows("profiles")
+        .await
+        .into_iter()
+        .filter(|p| p["vendor_id"] == vendor2_id)
+        .collect();
+    assert!(
+        vendor2_profiles.is_empty(),
+        "neither recycled-ID account 300 nor reparented shadow 500 may be bound into profiles: {vendor2_profiles:?}"
+    );
+}

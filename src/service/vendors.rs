@@ -206,7 +206,23 @@ impl Service {
             .await?;
             for c in &members {
                 let aid = int(c, "account_id");
-                if flag(c, "account_deleted") {
+                let account = one(
+                    db,
+                    "SELECT name,deleted,root_id,created_at FROM accounts WHERE id=?",
+                    &[json!(aid)],
+                )
+                .await?;
+                if flag(&account, "deleted") || int(&account, "root_id") != aid {
+                    continue;
+                }
+                let replaced_or_deleted = optional(
+                    db,
+                    "SELECT 1 FROM settlements s JOIN account_deletions d ON d.settlement_id=s.id WHERE s.cycle_id=? AND (d.status='done' OR d.account_created_at!=?) LIMIT 1",
+                    &[c["id"].clone(), account["created_at"].clone()],
+                )
+                .await?
+                .is_some();
+                if replaced_or_deleted {
                     continue;
                 }
                 let has_profile = optional(
@@ -231,11 +247,10 @@ impl Service {
                 .await?
                 .is_some();
                 if !has_profile && !has_other_cycle && !deleting {
-                    let member_name = c["current_name"].as_str().unwrap_or(text(c, "name"));
                     exec(
                         db,
                         "INSERT INTO profiles(account_id,name,kind,vendor_id) VALUES(?,?,'paid',?)",
-                        &[json!(aid), json!(member_name), json!(vid)],
+                        &[json!(aid), account["name"].clone(), json!(vid)],
                     )
                     .await?;
                 }

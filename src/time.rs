@@ -65,6 +65,64 @@ fn parse_naive_datetime(s: &str) -> Option<PrimitiveDateTime> {
     Some(PrimitiveDateTime::new(date, time))
 }
 
+pub fn format_legacy_offset(d: OffsetDateTime) -> String {
+    let micros = d.microsecond();
+    let frac = if micros == 0 {
+        String::new()
+    } else {
+        format!(".{micros:06}")
+    };
+    let suffix = if d.offset().is_utc() {
+        "Z".to_owned()
+    } else {
+        let total = d.offset().whole_seconds();
+        let sign = if total < 0 { '-' } else { '+' };
+        let abs = total.unsigned_abs();
+        let (h, m, sec) = (abs / 3600, (abs % 3600) / 60, abs % 60);
+        if sec == 0 {
+            format!("{sign}{h:02}:{m:02}")
+        } else {
+            format!("{sign}{h:02}:{m:02}:{sec:02}")
+        }
+    };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{frac}{suffix}",
+        d.year(),
+        d.month() as u8,
+        d.day(),
+        d.hour(),
+        d.minute(),
+        d.second(),
+    )
+}
+
+pub fn legacy_datetime(s: &str) -> Option<String> {
+    let normalized: std::borrow::Cow<'_, str> = if s.contains(' ') {
+        std::borrow::Cow::Owned(s.replace(' ', "T"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    };
+    if let Ok(d) = OffsetDateTime::parse(&normalized, &Rfc3339) {
+        return Some(format_legacy_offset(d));
+    }
+    let d = parse_naive_datetime(s)?;
+    let micros = d.microsecond();
+    let frac = if micros == 0 {
+        String::new()
+    } else {
+        format!(".{micros:06}")
+    };
+    Some(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{frac}",
+        d.year(),
+        d.month() as u8,
+        d.day(),
+        d.hour(),
+        d.minute(),
+        d.second(),
+    ))
+}
+
 fn parse_canonical_utc(s: &str) -> Option<OffsetDateTime> {
     let b = s.as_bytes();
     if b.len() != 32

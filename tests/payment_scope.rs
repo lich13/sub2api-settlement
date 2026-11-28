@@ -886,4 +886,339 @@ async fn deleted_account_retains_open_cycle_and_history_while_http_hardening_hol
         )
         .await;
     assert_eq!(void_status, StatusCode::OK);
+
+    // Independent open cycle on a deleted account propagates `account_deleted == 1` in `/previews`.
+    let preview_reopened =
+        cycle_preview(&web, &admin_session, c100, "deleted-reopened-preview-100").await;
+    assert_eq!(preview_reopened["cycles"][0]["cycle"]["account_deleted"], 1);
+}
+
+#[tokio::test]
+async fn reparented_target_and_detached_shadow_child_guard_deletion_safety_and_cross_upgrade_idempotency_replays()
+ {
+    use axum::{
+        Json, Router,
+        extract::{Path as AxumPath, State},
+        http::{HeaderMap, header},
+        routing::get,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Clone)]
+    struct Upstream {
+        fixture_path: std::path::PathBuf,
+        delete_200_calls: Arc<AtomicUsize>,
+        delete_100_calls: Arc<AtomicUsize>,
+    }
+
+    async fn auth(headers: HeaderMap) -> (StatusCode, Json<Value>) {
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if token == "Bearer valid-admin" {
+            (
+                StatusCode::OK,
+                Json(
+                    json!({"code":0,"data":{"id":1,"username":"Fixture Admin","role":"admin","status":"active"}}),
+                ),
+            )
+        } else {
+            (StatusCode::UNAUTHORIZED, Json(json!({"code": 1})))
+        }
+    }
+
+    async fn delete_account(
+        State(state): State<Upstream>,
+        AxumPath(id): AxumPath<i64>,
+    ) -> (StatusCode, Json<Value>) {
+        if id == 200 {
+            state.delete_200_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        if id == 100 {
+            state.delete_100_calls.fetch_add(1, Ordering::SeqCst);
+            // Simulate PostgreSQL `ON DELETE SET NULL`: parent 100 is deleted, while former shadow child 101
+            // detaches (`parent_account_id = null`, so `inventory::roots` gives `101` `root_id = 101`) and survives!
+            let mut source: Value =
+                serde_json::from_slice(&std::fs::read(&state.fixture_path).unwrap()).unwrap();
+            for account in source["accounts"].as_array_mut().unwrap() {
+                if account["id"] == 100 {
+                    account["deleted"] = json!(true);
+                } else if account["id"] == 101 || account["id"] == 102 {
+                    account["parent_account_id"] = Value::Null;
+                    account["deleted"] = json!(account["id"] == 102);
+                }
+            }
+            std::fs::write(&state.fixture_path, serde_json::to_vec(&source).unwrap()).unwrap();
+        }
+        (StatusCode::OK, Json(json!({"code": 0})))
+    }
+
+    let shared_path = Arc::new(std::sync::Mutex::new(std::path::PathBuf::new()));
+    let delete_200_calls = Arc::new(AtomicUsize::new(0));
+    let delete_100_calls = Arc::new(AtomicUsize::new(0));
+    let router = Router::new().route("/api/v1/auth/me", get(auth)).route(
+        "/api/v1/admin/accounts/{id}",
+        axum::routing::delete({
+            let path_holder = shared_path.clone();
+            let d200 = delete_200_calls.clone();
+            let d100 = delete_100_calls.clone();
+            move |id| {
+                let st = Upstream {
+                    fixture_path: path_holder.lock().unwrap().clone(),
+                    delete_200_calls: d200.clone(),
+                    delete_100_calls: d100.clone(),
+                };
+                delete_account(State(st), id)
+            }
+        }),
+    );
+
+    let web =
+        ApiHarness::with_upstream_router(support::legacy::fixture_data(), true, router, |cfg| {
+            *shared_path.lock().unwrap() = cfg.fixture.clone().unwrap();
+            cfg.external_writes = true;
+        })
+        .await;
+    let admin_session = web.login("valid-admin", 1).await;
+
+    // 1a. Enqueue guard: if account 300 was reparented into a shadow child (`root_id != id`), `settle` rejects `delete_cycle_ids`.
+    let c300 = create_cycle(&web.app, 300, "reparent-before-settle-300").await["id"]
+        .as_i64()
+        .unwrap();
+    let p300 = cycle_preview(&web, &admin_session, c300, "reparent-preview-300").await;
+    {
+        let mut source: Value =
+            serde_json::from_slice(&std::fs::read(&web.fixture_path).unwrap()).unwrap();
+        for a in source["accounts"].as_array_mut().unwrap() {
+            if a["id"] == 300 {
+                a["parent_account_id"] = json!(200);
+            }
+        }
+        web.write_source(&source);
+        web.app.service.sync(true).await.unwrap();
+    }
+    let (s300_status, s300_body) = web
+        .post(
+            &admin_session,
+            "/settlements",
+            &json!({"preview_id": p300["id"], "renewals": [], "delete_cycle_ids": [c300]}),
+            "reparent-settle-300",
+        )
+        .await;
+    assert_eq!(
+        s300_status,
+        StatusCode::CONFLICT,
+        "reparented account must be rejected on settle delete enqueue: {s300_body}"
+    );
+    assert!(web.rows("account_deletions").await.is_empty());
+
+    // Restore 300 to root, then test 1b: reparenting account 200 AFTER enqueue causes `probe_deletion` to return `"changed"` without calling upstream DELETE!
+    {
+        let mut source: Value =
+            serde_json::from_slice(&std::fs::read(&web.fixture_path).unwrap()).unwrap();
+        for a in source["accounts"].as_array_mut().unwrap() {
+            if a["id"] == 300 {
+                a["parent_account_id"] = Value::Null;
+            }
+        }
+        web.write_source(&source);
+        web.app.service.sync(true).await.unwrap();
+    }
+    let c200 = create_cycle(&web.app, 200, "reparent-after-enqueue-200").await["id"]
+        .as_i64()
+        .unwrap();
+    let p200 = cycle_preview(&web, &admin_session, c200, "reparent-preview-200").await;
+    let (s200_status, s200_res) = web
+        .post(
+            &admin_session,
+            "/settlements",
+            &json!({"preview_id": p200["id"], "renewals": [], "delete_cycle_ids": [c200]}),
+            "reparent-settle-200",
+        )
+        .await;
+    assert_eq!(s200_status, StatusCode::OK);
+    let job_200 = s200_res["deletions"][0]["id"].as_i64().unwrap();
+    {
+        let mut source: Value =
+            serde_json::from_slice(&std::fs::read(&web.fixture_path).unwrap()).unwrap();
+        for a in source["accounts"].as_array_mut().unwrap() {
+            if a["id"] == 200 {
+                a["parent_account_id"] = json!(300);
+            }
+        }
+        web.write_source(&source);
+    }
+    web.app.pending_deletions().await.unwrap();
+    assert_eq!(
+        delete_200_calls.load(Ordering::SeqCst),
+        0,
+        "upstream DELETE must NEVER be called on a reparented account"
+    );
+    let row_200 = web
+        .rows("account_deletions")
+        .await
+        .into_iter()
+        .find(|r| r["id"] == job_200)
+        .unwrap();
+    assert_eq!(row_200["status"], "failed");
+    assert_eq!(row_200["error"], "账号身份已变化，未执行删除");
+
+    // 2. Post-DELETE detached shadow child absence check:
+    // Account 100 has shadow children 101 & 102. Upstream DELETE deletes 100 and 102, while 101 detaches (`root_id = 101`) and survives!
+    let c100 = create_cycle(&web.app, 100, "detached-shadow-100").await["id"]
+        .as_i64()
+        .unwrap();
+    let p100 = cycle_preview(&web, &admin_session, c100, "detached-shadow-preview-100").await;
+    let (s100_status, s100_res) = web
+        .post(
+            &admin_session,
+            "/settlements",
+            &json!({"preview_id": p100["id"], "renewals": [], "delete_cycle_ids": [c100]}),
+            "detached-shadow-settle-100",
+        )
+        .await;
+    assert_eq!(s100_status, StatusCode::OK);
+    let job_100 = s100_res["deletions"][0]["id"].as_i64().unwrap();
+
+    web.app.pending_deletions().await.unwrap();
+    assert_eq!(delete_100_calls.load(Ordering::SeqCst), 1);
+    let row_100 = web
+        .rows("account_deletions")
+        .await
+        .into_iter()
+        .find(|r| r["id"] == job_100)
+        .unwrap();
+    assert_eq!(
+        row_100["status"], "failed",
+        "surviving detached shadow child 101 (root_id == 101) must prevent false 'done': {row_100}"
+    );
+    assert!(
+        !web.rows("rust_deletion_scopes").await.is_empty(),
+        "queued -> running must snapshot live target set into rust_deletion_scopes"
+    );
+
+    // Even if job is in 'verify' and later shadow child 101 is replaced by a recycled ID 101 with a different created_at,
+    // probe_deletion checks matching created_at so once original 101 is gone, verify settles to 'done'.
+    {
+        let mut db = web.app.service.store.write().await.unwrap();
+        sqlx::query("UPDATE account_deletions SET status='verify' WHERE id=?")
+            .bind(job_100)
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        db.commit().await.unwrap();
+    }
+    web.app.pending_deletions().await.unwrap();
+    assert_eq!(
+        web.rows("account_deletions")
+            .await
+            .into_iter()
+            .find(|r| r["id"] == job_100)
+            .unwrap()["status"],
+        "failed",
+        "verify polling also catches surviving detached shadow child 101"
+    );
+
+    // Now delete original 101 (or recycle 101 with a brand-new created_at) and verify job transitions 'verify' -> 'done'.
+    {
+        let mut db = web.app.service.store.write().await.unwrap();
+        sqlx::query("UPDATE account_deletions SET status='verify' WHERE id=?")
+            .bind(job_100)
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        db.commit().await.unwrap();
+        let mut source: Value =
+            serde_json::from_slice(&std::fs::read(&web.fixture_path).unwrap()).unwrap();
+        for a in source["accounts"].as_array_mut().unwrap() {
+            if a["id"] == 101 {
+                a["created_at"] = json!("2026-09-01T00:00:00+00:00");
+            }
+        }
+        web.write_source(&source);
+    }
+    web.app.pending_deletions().await.unwrap();
+    assert_eq!(
+        web.rows("account_deletions")
+            .await
+            .into_iter()
+            .find(|r| r["id"] == job_100)
+            .unwrap()["status"],
+        "done",
+        "recycled child ID with different created_at does not block deletion completion"
+    );
+
+    // 5. Cross-upgrade Idempotency-Key replay compatibility:
+    // Seed a pre-upgrade `requests` row hashed under fd3f4ed's legacy `normalize_datetime` format.
+    let pre_upgrade_legacy_payload = json!({
+        "account_id": 300,
+        "name": "Pre-upgrade cycle",
+        "cost": "12.00",
+        "creditor_id": 2,
+        "start": "2025-01-01T08:00:00+08:00",
+        "start_mode": "exact",
+        "cost_kind": "exact",
+    });
+    let pre_upgrade_sig = settlement::json::digest(&json!(["create", pre_upgrade_legacy_payload]));
+    let stored_response = json!({"id": 777});
+    {
+        let mut db = web.app.service.store.write().await.unwrap();
+        sqlx::query("INSERT INTO requests(actor_id,key,signature,response) VALUES(1,?,?,?)")
+            .bind("pre-upgrade-idem-key")
+            .bind(&pre_upgrade_sig)
+            .bind(settlement::json::dumps(&stored_response))
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        db.commit().await.unwrap();
+    }
+
+    let before_cycles = web.rows("cycles").await.len();
+    let (replay_status, replay_body) = web
+        .post(
+            &admin_session,
+            "/cycles",
+            &json!({
+                "account_id": 300,
+                "name": "Pre-upgrade cycle",
+                "cost": "12.00",
+                "creditor_id": 2,
+                "start": "2025-01-01T08:00:00+08:00",
+                "start_mode": "exact"
+            }),
+            "pre-upgrade-idem-key",
+        )
+        .await;
+    assert_eq!(
+        replay_status,
+        StatusCode::OK,
+        "retrying in-flight pre-upgrade request with same Idempotency-Key must replay: {replay_body}"
+    );
+    assert_eq!(replay_body, stored_response);
+    assert_eq!(web.rows("cycles").await.len(), before_cycles);
+
+    let (conflict_status, _) = web
+        .post(
+            &admin_session,
+            "/cycles",
+            &json!({
+                "account_id": 300,
+                "name": "Pre-upgrade cycle",
+                "cost": "12.00",
+                "creditor_id": 2,
+                "start": "2025-01-01T08:00:01+08:00",
+                "start_mode": "exact"
+            }),
+            "pre-upgrade-idem-key",
+        )
+        .await;
+    assert_eq!(
+        conflict_status,
+        StatusCode::CONFLICT,
+        "different timestamp under same Idempotency-Key must still 409"
+    );
 }

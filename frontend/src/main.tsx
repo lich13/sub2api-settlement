@@ -25,6 +25,7 @@ import type {
   Order,
   Overview,
   Vendor,
+  VendorPeriod,
 } from "./types";
 import { useAccountState } from "./useAccountState";
 import {
@@ -461,10 +462,43 @@ export function App() {
     () => vendors.flatMap((v) => v.periods),
     [vendors],
   );
-  const openVendorPeriods = useMemo(
-    () => allVendorPeriods.filter((p) => p.status === "open"),
-    [allVendorPeriods],
-  );
+  const openVendorPeriods = useMemo(() => {
+    const byId = new Map<number, VendorPeriod>(
+      allVendorPeriods
+        .filter((p) => p.status === "open")
+        .map((p) => [p.id, p]),
+    );
+    const historyBuckets = new Map<number, Cycle[]>();
+    for (const c of history.cycles) {
+      if (c.status === "open" && c.vendor_period_id != null) {
+        let list = historyBuckets.get(c.vendor_period_id);
+        if (!list) {
+          list = [];
+          historyBuckets.set(c.vendor_period_id, list);
+        }
+        list.push(c);
+      }
+    }
+    for (const [pid, members] of historyBuckets) {
+      if (!byId.has(pid)) {
+        const first = members[0];
+        byId.set(pid, {
+          id: pid,
+          vendor_id: first.vendor_id ?? 0,
+          name: first.vendor_period_name || first.name,
+          cost_fen: first.cost_fen,
+          creditor_id: first.creditor_id,
+          start: first.start,
+          end: first.end,
+          start_confirmed: first.start_confirmed ?? true,
+          status: "open",
+          version: first.vendor_period_version ?? 1,
+          members,
+        });
+      }
+    }
+    return [...byId.values()];
+  }, [allVendorPeriods, history.cycles]);
   const archivedVendorIds = useMemo(
     () => new Set(vendors.filter((v) => !!v.archived_at).map((v) => v.id)),
     [vendors],
@@ -1246,6 +1280,7 @@ export function App() {
           }
           cycles={settleCycles}
           vendorPeriods={allVendorPeriods}
+          archivedVendorIds={archivedVendorIds}
           catalog={catalog}
           done={saved}
           close={() => setSettlement(null)}

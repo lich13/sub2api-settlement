@@ -66,6 +66,9 @@ impl Service {
                 .get(&int(cycle, "account_id"))
         {
             cycle["name"] = account["name"].clone();
+            if cycle.get("account_deleted").is_some() || flag(account, "deleted") {
+                cycle["account_deleted"] = json!(i64::from(flag(account, "deleted")));
+            }
         }
     }
 
@@ -540,7 +543,7 @@ impl Service {
         } else {
             all(
                 &mut db,
-                "SELECT * FROM cycles WHERE id IN (SELECT value FROM json_each(?))",
+                "SELECT c.*,a.deleted AS account_deleted FROM cycles c JOIN accounts a ON a.id=c.account_id WHERE c.id IN (SELECT value FROM json_each(?))",
                 &[Value::String(dumps(ids))],
             )
             .await?

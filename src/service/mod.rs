@@ -141,6 +141,18 @@ impl Service {
         action: &str,
         payload: &Value,
     ) -> Result<Option<Value>> {
+        self.replay_with_raw(actor, key, action, payload, None)
+            .await
+    }
+
+    pub(crate) async fn replay_with_raw(
+        &self,
+        actor: &Value,
+        key: &str,
+        action: &str,
+        payload: &Value,
+        raw: Option<&Value>,
+    ) -> Result<Option<Value>> {
         valid_key(key)?;
         let mut db = self.store.conn().await?;
         if let Some(p) = store::optional(
@@ -150,7 +162,15 @@ impl Service {
         )
         .await?
         {
-            if p["signature"] != digest(&json!([action, payload])) {
+            let signature = digest(&json!([action, payload]));
+            if p["signature"] != signature
+                && !crate::input::legacy_signature_matches(
+                    text(&p, "signature"),
+                    action,
+                    payload,
+                    raw,
+                )
+            {
                 return Err(Error::conflict("操作编号已用于其他请求"));
             }
             return Ok(Some(serde_json::from_str(text(&p, "response"))?));
@@ -167,6 +187,21 @@ impl Service {
         prepared: Prepared,
         session_id: Option<&str>,
     ) -> Result<Value> {
+        self.mutate_with_raw(actor, key, action, payload, None, prepared, session_id)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn mutate_with_raw(
+        &self,
+        actor: &Value,
+        key: &str,
+        action: &str,
+        payload: &Value,
+        raw: Option<&Value>,
+        prepared: Prepared,
+        session_id: Option<&str>,
+    ) -> Result<Value> {
         valid_key(key)?;
         let signature = digest(&json!([action, payload]));
         let mut db = self.store.write().await?;
@@ -177,7 +212,14 @@ impl Service {
         )
         .await?
         {
-            if p["signature"] != signature {
+            if p["signature"] != signature
+                && !crate::input::legacy_signature_matches(
+                    text(&p, "signature"),
+                    action,
+                    payload,
+                    raw,
+                )
+            {
                 return Err(Error::conflict("操作编号已用于其他请求"));
             }
             return Ok(serde_json::from_str(text(&p, "response"))?);

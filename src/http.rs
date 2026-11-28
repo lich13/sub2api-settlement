@@ -369,12 +369,17 @@ impl App {
         {
             admin(actor)?;
         }
+        let raw_dates = (body.get("start").is_some_and(Value::is_string)
+            || body.get("end").is_some_and(Value::is_string))
+        .then(|| json!({"start": body.get("start"), "end": body.get("end")}));
         let payload = crate::input::normalize(kind, body)?;
         let action = entity
             .map(|id| format!("{kind}:{id}"))
             .unwrap_or_else(|| kind.to_owned());
         let key = header(headers, "Idempotency-Key");
-        let replay = s.replay(actor, key, &action, &payload).await?;
+        let replay = s
+            .replay_with_raw(actor, key, &action, &payload, raw_dates.as_ref())
+            .await?;
         if let Some(value) = replay {
             return Ok(value);
         }
@@ -419,11 +424,27 @@ impl App {
             let _guard = self.deletion_lock.lock().await;
             self.reconcile_before_void(kind, required_entity(entity)?)
                 .await?;
-            s.mutate(actor, key, &action, &payload, prepared, Some(sid))
-                .await?
+            s.mutate_with_raw(
+                actor,
+                key,
+                &action,
+                &payload,
+                raw_dates.as_ref(),
+                prepared,
+                Some(sid),
+            )
+            .await?
         } else {
-            s.mutate(actor, key, &action, &payload, prepared, Some(sid))
-                .await?
+            s.mutate_with_raw(
+                actor,
+                key,
+                &action,
+                &payload,
+                raw_dates.as_ref(),
+                prepared,
+                Some(sid),
+            )
+            .await?
         };
         if (kind == "settle" && !array(&result["deletions"]).is_empty()) || kind == "delete-retry" {
             self.deletion_wake.notify_one();

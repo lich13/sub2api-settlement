@@ -7,6 +7,7 @@ import {
 } from "./ManualBilling";
 import {
   api,
+  ApiError,
   money,
   costInput,
   amountPattern,
@@ -853,7 +854,6 @@ export function VendorBillPanel({
   const [csv, setCsv] = useState("");
   const [fileName, setFileName] = useState("");
   const [preview, setPreview] = useState<VendorBillPreview | null>(null);
-  const [previewedKey, setPreviewedKey] = useState("");
   const [ambiguous, setAmbiguous] = useState<LocalUnmatched[]>([]);
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
@@ -900,7 +900,6 @@ export function VendorBillPanel({
     if (confirmingRef.current) return;
     ++seq.current;
     setPreview(null);
-    setPreviewedKey("");
     setBusy(false);
   }
 
@@ -938,16 +937,6 @@ export function VendorBillPanel({
     }
     const nextCsv = override ? override.csv : csv;
     const nextFileName = override ? override.fileName : fileName;
-    const requestKey = JSON.stringify([
-      period.version,
-      end,
-      existing,
-      manual.source,
-      canonicalManualBasis(manual.basis),
-      nextFileName,
-      nextCsv,
-    ]);
-    if (preview && previewedKey === requestKey) return;
     const token = ++seq.current;
     setBusy(true);
     setError("");
@@ -968,7 +957,6 @@ export function VendorBillPanel({
       );
       if (token !== seq.current) return;
       setPreview(p);
-      setPreviewedKey(requestKey);
       setAmbiguous(
         p.local_unmatched?.filter((r) => r.reason === "ambiguous") || [],
       );
@@ -1004,7 +992,12 @@ export function VendorBillPanel({
         await onConfirmed();
       }
     } catch (e) {
-      if (mounted.current) setError((e as Error).message);
+      if (mounted.current) {
+        if (e instanceof ApiError && (e.status === 404 || e.status === 409)) {
+          setPreview(null);
+        }
+        setError((e as Error).message);
+      }
     } finally {
       confirmingRef.current = false;
       if (mounted.current) {

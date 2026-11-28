@@ -53,11 +53,29 @@ fn tcp_healthcheck(bind: SocketAddr) -> Result<()> {
         )
         .map_err(|_| settlement::error::Error::unavailable())?;
     let mut head = [0u8; 64];
-    let n = stream
-        .read(&mut head)
-        .map_err(|_| settlement::error::Error::unavailable())?;
-    let line = std::str::from_utf8(&head[..n]).unwrap_or("");
-    if !line.starts_with("HTTP/1.1 200") && !line.starts_with("HTTP/1.0 200") {
+    let mut filled = 0;
+    while filled < head.len() {
+        match stream.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                filled += n;
+                if head[..filled].contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(settlement::error::Error::unavailable()),
+        }
+    }
+    let status_line = head[..filled]
+        .split(|&b| b == b'\n')
+        .next()
+        .unwrap_or(&[])
+        .strip_suffix(b"\r")
+        .unwrap_or_else(|| head[..filled].split(|&b| b == b'\n').next().unwrap_or(&[]));
+    let ok = (status_line.starts_with(b"HTTP/1.1 200") || status_line.starts_with(b"HTTP/1.0 200"))
+        && matches!(status_line.get(12), None | Some(b' '));
+    if !ok {
         return Err(settlement::error::Error::unavailable());
     }
     Ok(())
@@ -208,5 +226,61 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn serve_dripped_response(chunks: Vec<Vec<u8>>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        std::thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut req_buf = [0u8; 256];
+                let _ = conn.read(&mut req_buf);
+                for chunk in chunks {
+                    if conn.write_all(&chunk).is_err() {
+                        break;
+                    }
+                    let _ = conn.flush();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn tcp_healthcheck_handles_short_reads_truncated_utf8_body_and_non_200_responses() {
+        let mut ok_chunks: Vec<Vec<u8>> = b"HTTP/1.1 200 OK\r\n".iter().map(|&b| vec![b]).collect();
+        // Trailing split UTF-8 bytes after `\n` must not break ASCII status-line verification.
+        ok_chunks.push(vec![0xe6, 0xb6]);
+        let ok_addr = serve_dripped_response(ok_chunks);
+        tcp_healthcheck(ok_addr).expect("dripped HTTP/1.1 200 succeeds");
+
+        let http10_chunks: Vec<Vec<u8>> = b"HTTP/1.0 200\n".chunks(2).map(|c| c.to_vec()).collect();
+        tcp_healthcheck(serve_dripped_response(http10_chunks))
+            .expect("dripped HTTP/1.0 200 succeeds");
+
+        for bad in [
+            b"HTTP/1.1 503 Service Unavailable\r\n".to_vec(),
+            b"HTTP/1.1 2000 Weird\r\n".to_vec(),
+            b"HTTP/1.1 20".to_vec(),
+            vec![b'X'; 80],
+            Vec::new(),
+        ] {
+            let chunks = if bad.is_empty() {
+                vec![]
+            } else {
+                bad.chunks(3).map(|c| c.to_vec()).collect()
+            };
+            assert!(
+                tcp_healthcheck(serve_dripped_response(chunks)).is_err(),
+                "expected failure for non-200 or truncated response"
+            );
+        }
     }
 }

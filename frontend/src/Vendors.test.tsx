@@ -685,12 +685,57 @@ describe("vendor bill panel", () => {
 
     await click(button("账单预览"));
     const billCalls = fetcher.mock.calls.filter(([input]) => String(input).endsWith("/bill-previews"));
-    expect(billCalls).toHaveLength(2);
-    expect(JSON.parse(String(billCalls[1][1]?.body))).toMatchObject({
+    expect(billCalls).toHaveLength(3);
+    expect(JSON.parse(String(billCalls[0][1]?.body))).toMatchObject({ version: 4, end });
+    expect(JSON.parse(String(billCalls[1][1]?.body))).toMatchObject({ version: 4, end });
+    expect(JSON.parse(String(billCalls[2][1]?.body))).toMatchObject({
       version: 5,
       end: "2026-10-02T00:00:00Z",
       csv: "timestamp,cost\n2026-09-20T00:00:00Z,10\n",
       file_name: "draft.csv",
     });
+  });
+
+  it("clears expired or evicted vendor bill preview on 404/409 confirm failure and refreshes on explicit click", async () => {
+    let previewSeq = 0;
+    let confirmSeq = 0;
+    const onConfirmed = vi.fn(async () => {});
+    const fetcher = vi.fn<typeof fetch>(async input => {
+      const path = String(input);
+      if (path.endsWith("/bill-previews")) {
+        previewSeq += 1;
+        return response(billPreview({ id: `vbp-${previewSeq}` }));
+      }
+      if (path.endsWith("/bill-confirm")) {
+        confirmSeq += 1;
+        if (confirmSeq === 1) {
+          return response({ detail: "记录不存在" }, 404);
+        }
+        return response({ ok: true });
+      }
+      return response({});
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    await render(
+      <VendorBillPanel
+        period={period({ version: 4, start_confirmed: true, bill_import_id: 9 })}
+        cycles={[cycle()]}
+        end="2026-10-01T00:00:00Z"
+        onConfirmed={onConfirmed}
+      />,
+    );
+
+    await click(button("沿用已导入账单"));
+    expect(previewSeq).toBe(1);
+    await click(button("确认分摊依据"));
+    expect(dom.host!.textContent).toContain("记录不存在");
+    expect(dom.host!.textContent).not.toContain("确认分摊依据");
+
+    await click(button("沿用已导入账单"));
+    expect(previewSeq).toBe(2);
+    await click(button("确认分摊依据"));
+    expect(confirmSeq).toBe(2);
+    expect(onConfirmed).toHaveBeenCalledTimes(1);
   });
 });
