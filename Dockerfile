@@ -18,10 +18,12 @@ RUN mkdir -p src xtask/src \
     && printf 'fn main() {}\n' > src/main.rs \
     && printf 'fn main() {}\n' > xtask/src/main.rs \
     && cargo build --release --locked --bin settlement \
-    && rm -rf src xtask/src target/release/deps/libsettlement* target/release/deps/settlement* target/release/settlement
+    && cargo clean --release --locked -p settlement -p settlement-tools \
+    && rm -rf src xtask/src
 COPY src ./src
 COPY xtask ./xtask
-RUN cargo build --release --locked --bin settlement
+RUN touch src/lib.rs src/main.rs xtask/src/main.rs \
+    && cargo build --release --locked --bin settlement
 
 FROM ${RUNTIME_IMAGE}
 RUN useradd -u 10002 -M settlement
