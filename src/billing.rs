@@ -366,19 +366,20 @@ pub(crate) fn reconcile_core(
     if !["proportional", "matched_only"].contains(&mode) {
         return Err(Error::invalid("账单分摊方式无效"));
     }
-    let mut included: Vec<&BillRow> = Vec::with_capacity(rows.len());
+    let mut included: Vec<(&BillRow, Decimal)> = Vec::with_capacity(rows.len());
     let mut outside: Vec<&BillRow> = Vec::new();
     let mut outside_total = Decimal::zero();
     let mut total = Decimal::zero();
     for r in rows {
+        let amt = Decimal::parse(&r.amount)?;
         if r.created_at.as_str() >= start && r.created_at.as_str() < end {
-            total.add_str(&r.amount)?;
+            total.add(&amt);
             if !diagnostics {
                 total.round_in_place(60);
             }
-            included.push(r);
+            included.push((r, amt));
         } else {
-            outside_total.add_str(&r.amount)?;
+            outside_total.add(&amt);
             if !diagnostics {
                 outside_total.round_in_place(60);
             }
@@ -396,7 +397,7 @@ pub(crate) fn reconcile_core(
     let mut identified: Vec<Option<&[usize]>> = Vec::with_capacity(included.len());
     let mut id_uses = vec![0_u32; usage.len()];
     let mut identified_count = 0_usize;
-    for r in &included {
+    for (r, _) in &included {
         if let Some(g) = by_id.get(r.request_id.as_str()) {
             identified.push(Some(g.as_slice()));
             identified_count += 1;
@@ -438,7 +439,7 @@ pub(crate) fn reconcile_core(
         for group in by_tokens.values_mut() {
             group.sort_unstable();
         }
-        for (i, r) in included.iter().enumerate() {
+        for (i, (r, _)) in included.iter().enumerate() {
             if identified[i].is_some() {
                 continue;
             }
@@ -466,7 +467,7 @@ pub(crate) fn reconcile_core(
     let mut unmatched_refs = Vec::new();
     let mut ambiguous = std::collections::BTreeSet::new();
     let mut weights: BTreeMap<i64, Decimal> = BTreeMap::new();
-    for (i, r) in included.into_iter().enumerate() {
+    for (i, (r, amt)) in included.into_iter().enumerate() {
         let (group, uses): (&[usize], &[u32]) = if let Some(g) = identified[i] {
             (g, &id_uses)
         } else {
@@ -476,7 +477,7 @@ pub(crate) fn reconcile_core(
             let local = &usage[group[0]];
             matched_refs.push(MatchedBillRowRef::new(r, local.id, local.user_id));
             let weight = weights.entry(local.user_id).or_insert_with(Decimal::zero);
-            weight.add_str(&r.amount)?;
+            weight.add(&amt);
             if !diagnostics {
                 weight.round_in_place(60);
             }
@@ -484,7 +485,7 @@ pub(crate) fn reconcile_core(
                 matched_usages.push(MatchedUsage {
                     usage_id: local.id,
                     user_id: local.user_id,
-                    amount: Decimal::parse(&r.amount)?,
+                    amount: amt,
                 });
             }
         } else {

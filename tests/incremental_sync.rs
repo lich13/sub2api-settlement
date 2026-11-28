@@ -153,7 +153,7 @@ fn minutes_before(value: &str, minutes: i64) -> String {
         .unwrap()
         .checked_sub(time::Duration::minutes(minutes))
         .unwrap();
-    time::normalize_datetime(&time::format(shifted)).unwrap()
+    time::format(shifted)
 }
 
 #[tokio::test]
@@ -872,6 +872,77 @@ async fn incremental_sync_with_historical_gap_skips_unchanged_settled_vendor_per
         d
     };
     assert_eq!(drifted, 1);
+
+    close_app(&app).await;
+}
+
+#[tokio::test]
+async fn differential_fingerprints_delete_vanished_buckets_and_idle_incremental_skips_sqlite_writes()
+ {
+    let temporary = TempDir::new().unwrap();
+    let fixture = temporary.path().join("source.json");
+    let accounts = [account(100, None)];
+    let initial_rows = vec![
+        usage(1, 100, 101, "1.00", "2024-01-01T01:00:00+00:00"),
+        usage(2, 100, 101, "2.00", "2024-01-02T01:00:00+00:00"),
+    ];
+    write_fixture(&fixture, 1, &accounts, &initial_rows);
+    let app = new_app(&temporary, &fixture).await;
+    sync_now(&app, true).await.unwrap();
+    assert_eq!(
+        fingerprints(&app)
+            .await
+            .into_iter()
+            .map(|(root, day, count, _, _)| (root, day, count))
+            .collect::<Vec<_>>(),
+        vec![
+            (100, "2024-01-01".to_owned(), 1),
+            (100, "2024-01-02".to_owned(), 1)
+        ]
+    );
+
+    // Remove the 2024-01-02 bucket upstream and reconcile -> vanished bucket is deleted differentially.
+    write_fixture(&fixture, 2, &accounts, &[initial_rows[0].clone()]);
+    sync_now(&app, true).await.unwrap();
+    assert_eq!(
+        fingerprints(&app)
+            .await
+            .into_iter()
+            .map(|(root, day, count, _, _)| (root, day, count))
+            .collect::<Vec<_>>(),
+        vec![(100, "2024-01-01".to_owned(), 1)]
+    );
+
+    // First incremental sync transitions mode to "incremental" and persists checkpoint.
+    sync_now(&app, false).await.unwrap();
+    let (_, persisted_incremental, _, _, mode) = sync_state(&app).await;
+    assert_eq!(mode, "incremental");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+    // Immediate idle incremental sync (<30m, 0 changes) skips rewriting SQLite `rust_sync_state`
+    // while keeping in-memory `sync_health` fresh and flushing cleanly on shutdown.
+    sync_now(&app, false).await.unwrap();
+    let (_, after_idle_incremental, _, _, _) = sync_state(&app).await;
+    assert_eq!(
+        after_idle_incremental, persisted_incremental,
+        "idle incremental sync within 30m must skip SQLite checkpoint rewrite"
+    );
+
+    let mut db = app.service.store.read().await.unwrap();
+    let (last_sync, _) = app.service.sync_health(&mut db).await.unwrap();
+    db.commit().await.unwrap();
+    assert!(
+        last_sync.as_str().unwrap() > persisted_incremental.as_str(),
+        "in-memory sync_health reflects latest idle poll timestamp"
+    );
+
+    app.service.flush_sync_state().await.unwrap();
+    let (_, flushed_incremental, _, _, _) = sync_state(&app).await;
+    assert_eq!(
+        flushed_incremental,
+        last_sync.as_str().unwrap(),
+        "flush_sync_state persists latest idle timestamp on shutdown"
+    );
 
     close_app(&app).await;
 }

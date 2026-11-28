@@ -7,9 +7,11 @@ use crate::{
     time,
 };
 use serde_json::{Value, json};
+
 fn public_job(row: Value) -> Value {
     without(row, &["session_id", "account_created_at"])
 }
+
 pub fn scope(aid: i64, rows: Vec<Value>) -> Result<Value> {
     let mut rows = rows
         .into_iter()
@@ -19,9 +21,20 @@ pub fn scope(aid: i64, rows: Vec<Value>) -> Result<Value> {
         return Err(Error::conflict("原账号已不存在，请刷新账号状态"));
     }
     rows.sort_by_key(|a| int(a, "id"));
-    let targets = rows.iter().map(|a|json!({"id":a["id"],"name":a["name"],"created_at":a["created_at"],"shadow":int(a,"id")!=aid})).collect::<Vec<_>>();
+    let targets = rows
+        .iter()
+        .map(|a| {
+            json!({
+                "id": a["id"],
+                "name": a["name"],
+                "created_at": a["created_at"],
+                "shadow": int(a, "id") != aid,
+            })
+        })
+        .collect::<Vec<_>>();
     Ok(json!({"account_id":aid,"targets":targets,"digest":digest(&json!([aid,targets]))}))
 }
+
 pub async fn scope_from_db(db: &mut Db, aid: i64) -> Result<Value> {
     scope(
         aid,
@@ -33,6 +46,7 @@ pub async fn scope_from_db(db: &mut Db, aid: i64) -> Result<Value> {
         .await?,
     )
 }
+
 pub async fn change(
     db: &mut Db,
     actor: &Value,
@@ -59,20 +73,24 @@ pub async fn change(
         return Err(Error::conflict("删除任务已经排队，请勿重复提交"));
     }
     if action == "retry" {
-        let saved = store::optional(
-            db,
-            "SELECT digest FROM rust_deletion_scopes WHERE deletion_id=?",
-            &[json!(jid)],
-        )
-        .await?;
-        if saved.is_some() || scope_digest.is_some() {
+        if let Some(expected) = scope_digest {
             let current = scope_from_db(db, int(&row, "account_id")).await?;
-            let expected =
-                scope_digest.or_else(|| saved.as_ref().and_then(|v| v["digest"].as_str()));
-            if expected != current["digest"].as_str() {
+            if Some(expected) != current["digest"].as_str() {
                 return Err(Error::conflict("删除范围已变化，请重新确认账号与影子账号"));
             }
-            exec(db,"INSERT INTO rust_deletion_scopes(deletion_id,digest,snapshot) VALUES(?,?,?) ON CONFLICT(deletion_id) DO UPDATE SET digest=excluded.digest,snapshot=excluded.snapshot",&[json!(jid),current["digest"].clone(),json!(dumps(&current))]).await?;
+            exec(
+                db,
+                "INSERT INTO rust_deletion_scopes(deletion_id,digest,snapshot) VALUES(?,?,?) ON CONFLICT(deletion_id) DO UPDATE SET digest=excluded.digest,snapshot=excluded.snapshot",
+                &[json!(jid), current["digest"].clone(), json!(dumps(&current))],
+            )
+            .await?;
+        } else {
+            exec(
+                db,
+                "DELETE FROM rust_deletion_scopes WHERE deletion_id=?",
+                &[json!(jid)],
+            )
+            .await?;
         }
     }
     let target = if action == "retry" {
@@ -80,7 +98,18 @@ pub async fn change(
     } else {
         "cancelled"
     };
-    exec(db,"UPDATE account_deletions SET status=?,actor_id=?,session_id=?,error=NULL,version=version+1,updated_at=? WHERE id=?",&[json!(target),actor["id"].clone(),json!(if action=="retry"{session}else{None}),json!(time::now()),json!(jid)]).await?;
+    exec(
+        db,
+        "UPDATE account_deletions SET status=?,actor_id=?,session_id=?,error=NULL,version=version+1,updated_at=? WHERE id=?",
+        &[
+            json!(target),
+            actor["id"].clone(),
+            json!(if action == "retry" { session } else { None }),
+            json!(time::now()),
+            json!(jid),
+        ],
+    )
+    .await?;
     audit(
         db,
         actor,
@@ -93,12 +122,19 @@ pub async fn change(
         &json!({"deletion_id":jid}),
     )
     .await?;
-    Ok(json!({"id":jid,"status":target}))
+    let updated = one(
+        db,
+        "SELECT * FROM account_deletions WHERE id=?",
+        &[json!(jid)],
+    )
+    .await?;
+    Ok(public_job(updated))
 }
+
 impl App {
     pub async fn deletion_list(&self, actor: &Value, ids: Option<&[i64]>) -> Result<Value> {
         admin(actor)?;
-        let mut db = self.service.store.read().await?;
+        let mut db = self.service.store.conn().await?;
         let rows = if let Some(ids) = ids {
             if ids.is_empty() {
                 Vec::new()
@@ -120,17 +156,51 @@ impl App {
         };
         Ok(json!({"items": rows.into_iter().map(public_job).collect::<Vec<_>>()}))
     }
+
     pub async fn recover_deletions(&self) -> Result<()> {
         let mut db = self.service.store.write().await?;
-        exec(&mut db,"UPDATE account_deletions SET status='verify',version=version+1,updated_at=? WHERE status='running'",&[json!(time::now())]).await?;
+        exec(
+            &mut db,
+            "UPDATE account_deletions SET status='verify',version=version+1,updated_at=? WHERE status='running'",
+            &[json!(time::now())],
+        )
+        .await?;
         db.commit().await?;
         Ok(())
     }
+
+    pub async fn reconcile_before_void(&self, kind: &str, entity_id: i64) -> Result<()> {
+        let mut db = self.service.store.conn().await?;
+        let jobs = if kind == "void-vendor" {
+            all(
+                &mut db,
+                "SELECT * FROM account_deletions WHERE status IN ('running','verify') AND settlement_id IN (SELECT settlement_id FROM cycles WHERE vendor_period_id=? AND settlement_id IS NOT NULL)",
+                &[json!(entity_id)],
+            )
+            .await?
+        } else {
+            all(
+                &mut db,
+                "SELECT * FROM account_deletions WHERE status IN ('running','verify') AND settlement_id=?",
+                &[json!(entity_id)],
+            )
+            .await?
+        };
+        drop(db);
+        for job in jobs {
+            if self.probe_deletion(&job).await == "deleted" {
+                self.settle_deletion_state(&job, &["running", "verify"], "done", None)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn pending_deletions(&self) -> Result<()> {
         if !self.config.external_writes {
             return Ok(());
         }
-        let mut db = self.service.store.read().await?;
+        let mut db = self.service.store.conn().await?;
         let ids = all(
             &mut db,
             "SELECT id FROM account_deletions WHERE status IN ('queued','verify') ORDER BY id LIMIT 16",
@@ -143,16 +213,42 @@ impl App {
         }
         Ok(())
     }
-    async fn finish_deletion(&self, job: &Value, status: &str, error: Option<&str>) -> Result<()> {
+
+    async fn settle_deletion_state(
+        &self,
+        job: &Value,
+        expected_statuses: &[&str],
+        status: &str,
+        error: Option<&str>,
+    ) -> Result<()> {
         let mut db = self.service.store.write().await?;
         let persisted_seq = if self.service.inventory.needs_persist().await {
             Some(self.service.inventory.persist_seq(&mut db).await?)
         } else {
             None
         };
-        let changed=exec(&mut db,"UPDATE account_deletions SET status=?,error=?,version=version+1,updated_at=? WHERE id=? AND status='running'",&[json!(status),json!(error),json!(time::now()),job["id"].clone()]).await?.rows_affected();
+        let changed = exec(
+            &mut db,
+            "UPDATE account_deletions SET status=?,error=?,version=version+1,updated_at=? WHERE id=? AND status IN (SELECT value FROM json_each(?))",
+            &[
+                json!(status),
+                json!(error),
+                json!(time::now()),
+                job["id"].clone(),
+                Value::String(dumps(&expected_statuses)),
+            ],
+        )
+        .await?
+        .rows_affected();
         if changed != 0 {
-            audit(&mut db,&json!({"id":job["actor_id"]}),&format!("account_deletion_{status}"),job["account_id"].clone(),&json!({"deletion_id":job["id"],"settlement_id":job["settlement_id"],"error":error})).await?;
+            audit(
+                &mut db,
+                &json!({"id":job["actor_id"]}),
+                &format!("account_deletion_{status}"),
+                job["account_id"].clone(),
+                &json!({"deletion_id":job["id"],"settlement_id":job["settlement_id"],"error":error}),
+            )
+            .await?;
         }
         db.commit().await?;
         if let Some(seq) = persisted_seq {
@@ -160,6 +256,7 @@ impl App {
         }
         Ok(())
     }
+
     async fn probe_deletion(&self, job: &Value) -> &'static str {
         let state = self.service.inventory.refresh(true).await;
         if !state["error"].is_null() {
@@ -180,43 +277,55 @@ impl App {
         }
         "present"
     }
+
     pub async fn process_deletion(&self, jid: i64) -> Result<()> {
         if !self.config.external_writes {
             return Err(Error::new(403, "当前实例禁止外部写操作"));
         }
         let _guard = self.deletion_lock.lock().await;
-        let mut db = self.service.store.write().await?;
+        let mut conn = self.service.store.conn().await?;
         let job = one(
-            &mut db,
+            &mut conn,
             "SELECT * FROM account_deletions WHERE id=?",
             &[json!(jid)],
         )
         .await?;
+        drop(conn);
         if job["status"] != "queued" && job["status"] != "verify" {
             return Ok(());
         }
-        exec(&mut db,"UPDATE account_deletions SET status='running',version=version+1,updated_at=? WHERE id=?",&[json!(time::now()),json!(jid)]).await?;
-        db.commit().await?;
-        let result = async {
-            match self.probe_deletion(&job).await {
-                "deleted" => return self.finish_deletion(&job, "done", None).await,
-                "unknown" => {
-                    return self
-                        .finish_deletion(&job, "verify", Some("删除状态暂不可核验"))
-                        .await;
-                }
-                "changed" => {
-                    return self
-                        .finish_deletion(&job, "failed", Some("账号身份已变化，未执行删除"))
-                        .await;
-                }
-                _ => {}
-            }
-            if job["status"] == "verify" {
+        match self.probe_deletion(&job).await {
+            "deleted" => {
                 return self
-                    .finish_deletion(&job, "failed", Some("账号仍存在，请重试删除"))
+                    .settle_deletion_state(&job, &["queued", "verify"], "done", None)
                     .await;
             }
+            "unknown" => {
+                if job["status"] == "verify" {
+                    return Ok(());
+                }
+                return self
+                    .settle_deletion_state(&job, &["queued"], "verify", Some("删除状态暂不可核验"))
+                    .await;
+            }
+            "changed" => {
+                return self
+                    .settle_deletion_state(
+                        &job,
+                        &["queued", "verify"],
+                        "failed",
+                        Some("账号身份已变化，未执行删除"),
+                    )
+                    .await;
+            }
+            _ => {}
+        }
+        if job["status"] == "verify" {
+            return self
+                .settle_deletion_state(&job, &["verify"], "failed", Some("账号仍存在，请重试删除"))
+                .await;
+        }
+        {
             let mut db = self.service.store.read().await?;
             let expected = store::optional(
                 &mut db,
@@ -237,8 +346,9 @@ impl App {
                 if changed {
                     drop(db);
                     return self
-                        .finish_deletion(
+                        .settle_deletion_state(
                             &job,
+                            &["queued"],
                             "failed",
                             Some("删除范围已变化，请重新确认账号与影子账号"),
                         )
@@ -261,19 +371,49 @@ impl App {
             drop(db);
             if s["status"] != "active" || open {
                 return self
-                    .finish_deletion(&job, "failed", Some("结算或周期已变化，未执行删除"))
+                    .settle_deletion_state(
+                        &job,
+                        &["queued"],
+                        "failed",
+                        Some("结算或周期已变化，未执行删除"),
+                    )
                     .await;
             }
-            let error = self.delete_upstream(&job).await;
+        }
+        {
+            let mut db = self.service.store.write().await?;
+            let changed = exec(
+                &mut db,
+                "UPDATE account_deletions SET status='running',version=version+1,updated_at=? WHERE id=? AND status='queued'",
+                &[json!(time::now()), json!(jid)],
+            )
+            .await?
+            .rows_affected();
+            db.commit().await?;
+            if changed == 0 {
+                return Ok(());
+            }
+        }
+        let result = async {
+            let error = self.delete_upstream(&job).await?;
             match self.probe_deletion(&job).await {
-                "deleted" => self.finish_deletion(&job, "done", None).await,
-                "unknown" => {
-                    self.finish_deletion(&job, "verify", Some("删除结果待核验，请勿重复结算"))
+                "deleted" => {
+                    self.settle_deletion_state(&job, &["running"], "done", None)
                         .await
                 }
-                _ => {
-                    self.finish_deletion(
+                "unknown" => {
+                    self.settle_deletion_state(
                         &job,
+                        &["running"],
+                        "verify",
+                        Some("删除结果待核验，请勿重复结算"),
+                    )
+                    .await
+                }
+                _ => {
+                    self.settle_deletion_state(
+                        &job,
+                        &["running"],
                         "failed",
                         Some(error.unwrap_or("账号删除未完成，可单独重试")),
                     )
@@ -283,43 +423,72 @@ impl App {
         }
         .await;
         if result.is_err() {
-            self.finish_deletion(&job, "verify", Some("删除结果待核验，请勿重复结算"))
-                .await?;
+            self.settle_deletion_state(
+                &job,
+                &["running"],
+                "verify",
+                Some("删除结果待核验，请勿重复结算"),
+            )
+            .await?;
         }
         Ok(())
     }
-    async fn delete_upstream(&self, job: &Value) -> Option<&'static str> {
-        let session = async {
-            let mut db = self.service.store.read().await?;
-            store::optional(
-                &mut db,
-                "SELECT * FROM sessions WHERE id=?",
-                &[job["session_id"].clone()],
+
+    async fn delete_upstream(&self, job: &Value) -> Result<Option<&'static str>> {
+        let mut conn = self.service.store.conn().await?;
+        let mut candidates = Vec::new();
+        if !job["session_id"].is_null()
+            && let Some(primary) = store::optional(
+                &mut conn,
+                "SELECT * FROM sessions WHERE id=? AND user_id=?",
+                &[job["session_id"].clone(), job["actor_id"].clone()],
             )
-            .await
+            .await?
+        {
+            candidates.push(primary);
         }
-        .await
-        .ok()
-        .flatten();
-        let Some(session) = session else {
-            return Some("登录已失效，请重新进入后重试删除");
+        let fallbacks = all(
+            &mut conn,
+            "SELECT * FROM sessions WHERE user_id=? AND expires_at>? ORDER BY expires_at DESC LIMIT 8",
+            &[job["actor_id"].clone(), json!(time::epoch())],
+        )
+        .await?;
+        drop(conn);
+        for s in fallbacks {
+            if !candidates.iter().any(|c| c["id"] == s["id"]) {
+                candidates.push(s);
+            }
+        }
+        let active: Vec<Value> = candidates
+            .into_iter()
+            .filter(|s| !time::is_expired(&s["expires_at"]))
+            .collect();
+        if active.is_empty() {
+            return Ok(Some("登录已失效，请重新进入后重试删除"));
+        }
+        let mut valid_token = None;
+        let mut last_reason = "管理员校验未通过，请重新登录后重试删除";
+        for session in active {
+            let Ok(token) = self.decrypt(text(&session, "token")) else {
+                continue;
+            };
+            let Ok(actor) = self.validate(&token).await else {
+                continue;
+            };
+            if actor["id"] != job["actor_id"] || actor["id"] != session["user_id"] {
+                last_reason = "管理员身份已变化，请重新登录后重试删除";
+                continue;
+            }
+            if admin(&actor).is_err() {
+                last_reason = "管理员权限已失效，请重新登录后重试删除";
+                continue;
+            }
+            valid_token = Some(token);
+            break;
+        }
+        let Some(token) = valid_token else {
+            return Ok(Some(last_reason));
         };
-        if time::is_expired(&session["expires_at"]) {
-            return Some("登录已失效，请重新进入后重试删除");
-        }
-        let result = async {
-            let token = self.decrypt(text(&session, "token"))?;
-            let actor = self.validate(&token).await?;
-            admin(&actor)?;
-            Ok::<_, Error>((token, actor))
-        }
-        .await;
-        let Ok((token, actor)) = result else {
-            return Some("管理员校验未通过，请重新登录后重试删除");
-        };
-        if actor["id"] != job["actor_id"] || actor["id"] != session["user_id"] {
-            return Some("管理员身份已变化，请重新登录后重试删除");
-        }
         let response = self
             .client
             .delete(format!(
@@ -331,18 +500,18 @@ impl App {
             .send()
             .await;
         let Ok(response) = response else {
-            return Some("删除请求未得到确认，请核对账号状态后重试");
+            return Ok(Some("删除请求未得到确认，请核对账号状态后重试"));
         };
         if [401, 403].contains(&response.status().as_u16()) {
-            return Some("管理员权限已失效，请重新登录后重试删除");
+            return Ok(Some("管理员权限已失效，请重新登录后重试删除"));
         }
         if !response.status().is_success() {
-            return Some("Sub2API 未确认删除，请核对账号状态后重试");
+            return Ok(Some("Sub2API 未确认删除，请核对账号状态后重试"));
         }
         match response.json::<Value>().await {
-            Ok(v) if v["code"] == 0 => None,
-            Ok(_) => Some("Sub2API 未确认删除，请核对账号状态后重试"),
-            Err(_) => Some("删除请求未得到确认，请核对账号状态后重试"),
+            Ok(v) if v["code"] == 0 => Ok(None),
+            Ok(_) => Ok(Some("Sub2API 未确认删除，请核对账号状态后重试")),
+            Err(_) => Ok(Some("删除请求未得到确认，请核对账号状态后重试")),
         }
     }
 }

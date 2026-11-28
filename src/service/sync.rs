@@ -7,6 +7,13 @@ use crate::{
 use std::{collections::BTreeSet, time::Duration};
 mod schedule;
 use schedule::Checkpoint;
+struct StageSummary {
+    cleared: bool,
+    scanned: i64,
+    max_id: i64,
+    staged: usize,
+}
+
 impl Service {
     pub async fn sync(&self, force: bool) -> Result<()> {
         let mut guard = self.sync_lock.lock().await;
@@ -22,7 +29,7 @@ impl Service {
         end: &str,
         start: Option<&str>,
     ) -> Result<()> {
-        let mut _guard = self.sync_lock.lock().await;
+        let _guard = self.sync_lock.lock().await;
         self.inventory.refresh(true).await;
         let inventory = self.inventory.state.read().await.rows.clone();
         let mut db = self.store.read().await?;
@@ -66,13 +73,10 @@ impl Service {
         let started = Instant::now();
         let result = self.run_sync_inner(scopes, incremental).await;
         if result.is_err() {
+            let msg = "消费记录同步失败，请稍后重试";
+            self.sync_state.write().await.sync_error = Some(msg.to_owned());
             let mut db = self.store.write().await?;
-            store::put(
-                &mut db,
-                "sync_error",
-                &json!("消费记录同步失败，请稍后重试"),
-            )
-            .await?;
+            store::put(&mut db, "sync_error", &json!(msg)).await?;
             db.commit().await?;
             tracing::warn!(
                 task = "usage_sync",
@@ -96,7 +100,14 @@ impl Service {
         if scopes.is_none() {
             self.inventory.refresh(true).await;
         }
-        let mut checkpoint = Checkpoint::load(&self.store, scopes.is_none(), incremental).await?;
+        let mem_inc = self.sync_state.read().await.last_incremental.clone();
+        let mut checkpoint = Checkpoint::load(
+            &self.store,
+            mem_inc.as_deref(),
+            scopes.is_none(),
+            incremental,
+        )
+        .await?;
         let mut snapshot = if checkpoint.incremental() {
             self.source
                 .incremental(checkpoint.watermark, &checkpoint.since()?)
@@ -105,7 +116,7 @@ impl Service {
             self.source.snapshot(scopes.clone()).await?
         };
         if scopes.is_some() || checkpoint.incremental() || checkpoint.daily() {
-            let mut db = self.store.read().await?;
+            let mut db = self.store.conn().await?;
             let counts = store::meta(&mut db, "cleanup_counts").await?;
             let changed = snapshot.header.cleanups.iter().any(|t| {
                 counts[int(t, "id").to_string()].as_i64().unwrap_or(0) != int(t, "deleted_rows")
@@ -125,7 +136,7 @@ impl Service {
             .cloned()
             .map(|a| (int(&a, "id"), a))
             .collect();
-        let mut db = self.store.read().await?;
+        let mut db = self.store.conn().await?;
         let known: BTreeMap<_, _> = all(&mut db, "SELECT id,root_id FROM accounts", &[])
             .await?
             .iter()
@@ -153,12 +164,37 @@ impl Service {
             // An incremental cursor is not evidence that older records vanished.
             scopes = Some(vec![]);
         }
-        let cleared = self.stage(&mut snapshot, &roots, &known).await?;
+        let summary = self
+            .stage(&mut snapshot, &roots, &known, checkpoint.incremental())
+            .await?;
         if checkpoint.reconcile() && checkpoint.fingerprints.is_none() {
             checkpoint.fingerprints = Some(snapshot.fingerprints().await?);
         }
+        if checkpoint.incremental()
+            && checkpoint.previous_mode == "incremental"
+            && checkpoint.previous_scanned == summary.scanned
+            && summary.max_id <= checkpoint.watermark
+            && summary.staged == 0
+            && !self.inventory.needs_persist().await
+            && self
+                .sync_state
+                .read()
+                .await
+                .persisted_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(1800))
+            && self
+                .users_and_meta_unchanged(&snapshot.header.users)
+                .await?
+        {
+            let now = time::now();
+            let mut state = self.sync_state.write().await;
+            state.last_sync = Some(now.clone());
+            state.last_incremental = Some(now);
+            state.sync_error = None;
+            return Ok(());
+        }
         let mut db = self.store.write().await?;
-        if !cleared {
+        if !summary.cleared {
             exec(&mut db, "DELETE FROM rust_sync_stage", &[]).await?;
             exec(&mut db, "DELETE FROM rust_sync_changed", &[]).await?;
         }
@@ -256,13 +292,16 @@ impl Service {
             exec(&mut db,"INSERT INTO usage_details SELECT s.id,s.detail FROM rust_sync_stage s LEFT JOIN usage_details d ON d.usage_id=s.id WHERE s.detail IS NOT NULL AND (d.payload IS NULL OR d.payload!=s.detail) ON CONFLICT(usage_id) DO UPDATE SET payload=excluded.payload",&[]).await?;
             exec(&mut db,"INSERT INTO rust_root_versions(root_id,version) SELECT root_id,1 FROM rust_sync_changed WHERE 1 ON CONFLICT(root_id) DO UPDATE SET version=version+1",&[]).await?;
         }
-        store::put(&mut db, "last_sync", &json!(time::now())).await?;
+        let sync_now = time::now();
+        store::put(&mut db, "last_sync", &json!(sync_now)).await?;
         store::put(&mut db, "sync_error", &Value::Null).await?;
         let (coverage_from, gaps) = Self::coverage_meta(&mut db).await?;
         let coverage_changed = coverage_from != old_coverage_from || gaps != old_gaps;
         let check_coverage =
             coverage_changed || (checkpoint.reconcile() && !array(&gaps).is_empty());
-        checkpoint.publish(&mut db, &roots).await?;
+        checkpoint
+            .publish(&mut db, &roots, &sync_now, summary.scanned, summary.max_id)
+            .await?;
         exec(&mut db, "DELETE FROM rust_sync_stage", &[]).await?;
         exec(&mut db, "DELETE FROM rust_sync_changed", &[]).await?;
         if scopes.is_none() {
@@ -287,6 +326,16 @@ impl Service {
             }
         }
         db.commit().await?;
+        {
+            let mut state = self.sync_state.write().await;
+            state.last_sync = Some(sync_now.clone());
+            state.persisted_last_sync = Some(sync_now.clone());
+            if scopes.is_none() {
+                state.last_incremental = Some(sync_now);
+            }
+            state.sync_error = None;
+            state.persisted_at = Some(Instant::now());
+        }
         if let Some(seq) = persisted_seq {
             self.inventory.mark_persisted(seq).await;
         }
@@ -388,16 +437,56 @@ impl Service {
         }
         Ok(())
     }
+    async fn users_and_meta_unchanged(&self, incoming_users: &[Value]) -> Result<bool> {
+        let mut db = self.store.conn().await?;
+        if store::meta(&mut db, "coverage_from").await?.is_null()
+            || !store::meta(&mut db, "sync_error").await?.is_null()
+        {
+            return Ok(false);
+        }
+        let rows = all(
+            &mut db,
+            "SELECT id,name,role,status,deleted FROM users",
+            &[],
+        )
+        .await?;
+        let existing: std::collections::HashMap<i64, Value> =
+            rows.into_iter().map(|u| (int(&u, "id"), u)).collect();
+        Ok(incoming_users.iter().all(|u| {
+            existing.get(&int(u, "id")).is_some_and(|cur| {
+                text(cur, "name") == text(u, "name")
+                    && text(cur, "role") == text(u, "role")
+                    && text(cur, "status") == text(u, "status")
+                    && int(cur, "deleted") == i64::from(flag(u, "deleted"))
+            })
+        }))
+    }
     async fn stage(
         &self,
         snapshot: &mut Snapshot,
         roots: &BTreeMap<i64, i64>,
         known: &BTreeMap<i64, i64>,
-    ) -> Result<bool> {
-        let mut cleared = false;
+        incremental_filter: bool,
+    ) -> Result<StageSummary> {
+        let mut summary = StageSummary {
+            cleared: false,
+            scanned: 0,
+            max_id: 0,
+            staged: 0,
+        };
+        let has_presence = if incremental_filter {
+            let mut db = self.store.conn().await?;
+            optional(&mut db, "SELECT 1 FROM rust_source_presence LIMIT 1", &[])
+                .await?
+                .is_some()
+        } else {
+            false
+        };
         while let Some(batch) = snapshot.next().await? {
+            summary.scanned += batch.len() as i64;
             let mut normalized = Vec::with_capacity(batch.len());
             for r in batch {
+                summary.max_id = summary.max_id.max(r.id);
                 let root = *roots
                     .get(&r.account_id)
                     .or(known.get(&r.account_id))
@@ -413,11 +502,58 @@ impl Service {
                     detail,
                 ));
             }
+            if incremental_filter && has_presence && !normalized.is_empty() {
+                use sqlx::Row;
+                let ids_json = dumps(&normalized.iter().map(|r| r.0).collect::<Vec<_>>());
+                let mut db = self.store.conn().await?;
+                let existing_rows = sqlx::query(
+                    "SELECT u.id,u.account_id,u.root_id,u.user_id,u.amount,u.created_at,d.payload \
+                     FROM usage u LEFT JOIN usage_details d ON d.usage_id=u.id \
+                     WHERE u.id IN (SELECT value FROM json_each(?))",
+                )
+                .bind(&ids_json)
+                .fetch_all(&mut *db)
+                .await?;
+                type ExistingTuple = (i64, i64, i64, String, String, Option<String>);
+                let mut existing = std::collections::HashMap::<i64, ExistingTuple>::with_capacity(
+                    existing_rows.len(),
+                );
+                for row in existing_rows {
+                    existing.insert(
+                        row.try_get(0)?,
+                        (
+                            row.try_get(1)?,
+                            row.try_get(2)?,
+                            row.try_get(3)?,
+                            row.try_get(4)?,
+                            row.try_get(5)?,
+                            row.try_get(6)?,
+                        ),
+                    );
+                }
+                drop(db);
+                normalized.retain(|r| {
+                    existing.get(&r.0).is_none_or(|cur| {
+                        cur.0 != r.1
+                            || cur.1 != r.2
+                            || cur.2 != r.3
+                            || cur.3 != r.4
+                            || cur.4 != r.5
+                            || r.6
+                                .as_ref()
+                                .is_some_and(|sd| cur.5.as_deref() != Some(sd.as_str()))
+                    })
+                });
+            }
+            if normalized.is_empty() {
+                continue;
+            }
+            summary.staged += normalized.len();
             let mut db = self.store.write().await?;
-            if !cleared {
+            if !summary.cleared {
                 exec(&mut db, "DELETE FROM rust_sync_stage", &[]).await?;
                 exec(&mut db, "DELETE FROM rust_sync_changed", &[]).await?;
-                cleared = true;
+                summary.cleared = true;
             }
             for chunk in normalized.chunks(1024) {
                 let mut q = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
@@ -436,7 +572,7 @@ impl Service {
             }
             db.commit().await?;
         }
-        Ok(cleared)
+        Ok(summary)
     }
     async fn coverage(
         &self,

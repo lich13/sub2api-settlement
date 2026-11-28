@@ -22,8 +22,11 @@ use std::{
     time::Duration,
 };
 use tempfile::TempDir;
-use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
-use tokio_util::sync::CancellationToken;
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, watch},
+    task::JoinHandle,
+};
 
 const MARKER: &str = "settlement-rust-browser-qa-v1";
 const USERS: [&str; 3] = ["林予 · 管理员", "小舟", "时雨"];
@@ -301,27 +304,32 @@ impl Api {
     }
 }
 
+async fn wait_stop(mut rx: watch::Receiver<bool>) {
+    let _ = rx.wait_for(|stopped| *stopped).await;
+}
+
 pub struct Running {
     pub app: App,
     pub origin: String,
-    cancel: CancellationToken,
+    cancel: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
     _workspace: Workspace,
     _assets: TempDir,
     _guard: CancelGuard,
 }
-struct CancelGuard(CancellationToken);
+struct CancelGuard(watch::Sender<bool>);
 impl Drop for CancelGuard {
     fn drop(&mut self) {
-        self.0.cancel();
+        let _ = self.0.send(true);
     }
 }
 impl Running {
     pub async fn close(self) {
-        self.cancel.cancel();
+        let _ = self.cancel.send(true);
         for task in self.tasks {
             let _ = task.await;
         }
+        let _ = self.app.service.flush_sync_state().await;
         self.app.service.source.close().await;
         self.app.service.store.close().await;
     }
@@ -371,9 +379,9 @@ pub async fn start(options: &Options, override_source: Option<Value>) -> Result<
     let origin = format!("http://{bind}");
     let upstream = TcpListener::bind(("127.0.0.1", 0)).await?;
     let verify = format!("http://{}", upstream.local_addr()?);
-    let cancel = CancellationToken::new();
+    let (cancel, cancel_rx) = watch::channel(false);
     let guard = CancelGuard(cancel.clone());
-    let stop = cancel.clone();
+    let stop = cancel_rx.clone();
     let upstream_router = Router::new()
         .route("/api/v1/auth/me", get(auth))
         .route("/api/v1/admin/accounts/{id}", delete(remove))
@@ -384,7 +392,7 @@ pub async fn start(options: &Options, override_source: Option<Value>) -> Result<
         });
     let mut tasks = vec![tokio::spawn(async move {
         let _ = axum::serve(upstream, upstream_router)
-            .with_graceful_shutdown(stop.cancelled_owned())
+            .with_graceful_shutdown(wait_stop(stop))
             .await;
     })];
     let app = App::new(Config {
@@ -404,18 +412,18 @@ pub async fn start(options: &Options, override_source: Option<Value>) -> Result<
     .await?;
     app.service.sync(true).await?;
     app.recover_deletions().await?;
-    let stop = cancel.clone();
+    let stop = cancel_rx.clone();
     let router = app.router();
     tasks.push(tokio::spawn(async move {
         let _ = axum::serve(listener, router)
-            .with_graceful_shutdown(stop.cancelled_owned())
+            .with_graceful_shutdown(wait_stop(stop))
             .await;
     }));
     let worker = app.clone();
-    let stop = cancel.clone();
+    let stop = cancel_rx;
     tasks.push(tokio::spawn(async move {
         loop {
-            tokio::select! { _=stop.cancelled()=>break, _=worker.deletion_wake.notified()=>{}, _=tokio::time::sleep(Duration::from_secs(5))=>{} }
+            tokio::select! { _=wait_stop(stop.clone())=>break, _=worker.deletion_wake.notified()=>{}, _=tokio::time::sleep(Duration::from_secs(5))=>{} }
             let _=worker.service.inventory.refresh(false).await;
             let _=worker.pending_deletions().await;
             let _=worker.service.sync(false).await;

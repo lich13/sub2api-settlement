@@ -1,9 +1,7 @@
 mod calculation;
 mod cycles;
 mod ledger;
-mod manual_basis;
 pub mod operations;
-mod presentation;
 mod reads;
 mod sync;
 pub mod vendor_billing;
@@ -19,16 +17,29 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, RwLock, Semaphore};
+
 pub type Db = sqlx::SqliteConnection;
+
+#[derive(Default)]
+pub struct SyncHealthState {
+    pub last_sync: Option<String>,
+    pub last_incremental: Option<String>,
+    pub persisted_last_sync: Option<String>,
+    pub sync_error: Option<String>,
+    pub persisted_at: Option<Instant>,
+}
+
 #[derive(Clone)]
 pub struct Service {
     pub store: Store,
     pub source: Source,
     pub inventory: Inventory,
     pub sync_lock: Arc<Mutex<Option<Instant>>>,
+    pub sync_state: Arc<RwLock<SyncHealthState>>,
     pub cpu: Arc<Semaphore>,
 }
+
 #[derive(Default)]
 pub struct Prepared {
     pub calculations: BTreeMap<i64, (Value, i64)>,
@@ -36,6 +47,7 @@ pub struct Prepared {
     pub bill: Option<(Value, i64)>,
     pub vendor_bill: Option<Value>,
 }
+
 impl Service {
     pub async fn new(store: Store, source: Source) -> Result<Self> {
         let inventory = Inventory::new(store.clone(), source.clone()).await?;
@@ -44,6 +56,7 @@ impl Service {
             source,
             inventory,
             sync_lock: Arc::new(Mutex::new(None)),
+            sync_state: Arc::new(RwLock::new(SyncHealthState::default())),
             cpu: Arc::new(Semaphore::new(
                 std::thread::available_parallelism()
                     .map(usize::from)
@@ -52,6 +65,74 @@ impl Service {
             )),
         })
     }
+
+    pub async fn sync_health(&self, db: &mut Db) -> Result<(Value, Value)> {
+        let rows = store::all(
+            db,
+            "SELECT key,value FROM meta WHERE key IN ('last_sync','sync_error')",
+            &[],
+        )
+        .await?;
+        let mut db_last = Value::Null;
+        let mut db_err = Value::Null;
+        for row in rows {
+            let val: Value = serde_json::from_str(row["value"].as_str().unwrap_or("null"))?;
+            match text(&row, "key") {
+                "last_sync" => db_last = val,
+                "sync_error" => db_err = val,
+                _ => {}
+            }
+        }
+        let state = self.sync_state.read().await;
+        if let Some(mem_last) = &state.last_sync
+            && db_last.as_str() == state.persisted_last_sync.as_deref()
+        {
+            let err = state.sync_error.as_ref().map_or(Value::Null, |e| json!(e));
+            return Ok((json!(mem_last), err));
+        }
+        Ok((db_last, db_err))
+    }
+
+    pub async fn flush_sync_state(&self) -> Result<()> {
+        let (last_sync, last_inc, sync_err, needs_flush) = {
+            let state = self.sync_state.read().await;
+            (
+                state.last_sync.clone(),
+                state.last_incremental.clone(),
+                state.sync_error.clone(),
+                state.last_sync.is_some() && state.last_sync != state.persisted_last_sync,
+            )
+        };
+        if !needs_flush {
+            return Ok(());
+        }
+        let mut db = self.store.write().await?;
+        if let Some(last) = &last_sync {
+            store::put(&mut db, "last_sync", &json!(last)).await?;
+        }
+        store::put(
+            &mut db,
+            "sync_error",
+            &sync_err.as_ref().map_or(Value::Null, |e| json!(e)),
+        )
+        .await?;
+        if let Some(inc) = &last_inc {
+            store::exec(
+                &mut db,
+                "UPDATE rust_sync_state SET last_incremental=? WHERE id=1",
+                &[json!(inc)],
+            )
+            .await?;
+        }
+        db.commit().await?;
+        let mut state = self.sync_state.write().await;
+        if state.last_sync == last_sync {
+            state.persisted_last_sync = last_sync;
+            state.persisted_at = Some(Instant::now());
+        }
+        Ok(())
+    }
+
     pub async fn replay(
         &self,
         actor: &Value,
@@ -60,7 +141,7 @@ impl Service {
         payload: &Value,
     ) -> Result<Option<Value>> {
         valid_key(key)?;
-        let mut db = self.store.read().await?;
+        let mut db = self.store.conn().await?;
         if let Some(p) = store::optional(
             &mut db,
             "SELECT * FROM requests WHERE actor_id=? AND key=?",
@@ -75,6 +156,7 @@ impl Service {
         }
         Ok(None)
     }
+
     pub async fn mutate(
         &self,
         actor: &Value,
@@ -194,9 +276,9 @@ impl Service {
         }
         Ok(result)
     }
-    pub async fn fresh(db: &mut Db) -> Result<()> {
-        let last = store::meta(db, "last_sync").await?;
-        let error = store::meta(db, "sync_error").await?;
+
+    pub async fn fresh(&self, db: &mut Db) -> Result<()> {
+        let (last, error) = self.sync_health(db).await?;
         if !error.is_null()
             || last.is_null()
             || time::parse(&time::now())? - time::parse(last.as_str().unwrap_or(""))?
@@ -206,11 +288,22 @@ impl Service {
         }
         Ok(())
     }
+
     pub async fn assert_not_deleting(db: &mut Db, account: i64) -> Result<()> {
-        if store::optional(db,"SELECT 1 AS found FROM account_deletions WHERE account_id=? AND status IN ('queued','running','verify')",&[json!(account)]).await?.is_some(){return Err(Error::conflict("账号删除处理中，请等待核验完成"));}
+        if store::optional(
+            db,
+            "SELECT 1 AS found FROM account_deletions WHERE account_id=? AND status IN ('queued','running','verify')",
+            &[json!(account)],
+        )
+        .await?
+        .is_some()
+        {
+            return Err(Error::conflict("账号删除处理中，请等待核验完成"));
+        }
         Ok(())
     }
 }
+
 pub fn admin(actor: &Value) -> Result<()> {
     if text(actor, "role") != "admin" {
         return Err(Error::new(403, "仅管理员可执行此操作"));

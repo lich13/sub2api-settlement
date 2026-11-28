@@ -31,6 +31,7 @@ pub struct App {
     pub metrics: Arc<crate::metrics::Metrics>,
     pub reminders: Arc<crate::reminders::Reminders>,
     _ledger_lock: Option<Arc<crate::keys::LedgerLock>>,
+    index_html: Option<Arc<Vec<u8>>>,
     pub deletion_lock: Arc<Mutex<()>>,
     pub deletion_wake: Arc<Notify>,
     pub requests: Arc<Semaphore>,
@@ -56,6 +57,9 @@ impl App {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| Error::unavailable())?;
+        let index_html = std::fs::read(config.assets.join("index.html"))
+            .ok()
+            .map(Arc::new);
         Ok(Self {
             config,
             service,
@@ -65,6 +69,7 @@ impl App {
             metrics: Arc::new(metrics),
             reminders: Arc::new(reminders),
             _ledger_lock: ledger_lock,
+            index_html,
             deletion_lock: Arc::new(Mutex::new(())),
             deletion_wake: Arc::new(Notify::new()),
             requests: Arc::new(Semaphore::new(64)),
@@ -119,7 +124,7 @@ impl App {
     async fn authenticate(&self, headers: &HeaderMap, write: bool) -> Result<(Value, String)> {
         let raw = cookie(headers);
         let sid = hash(raw.as_bytes());
-        let mut db = self.service.store.read().await?;
+        let mut db = self.service.store.conn().await?;
         let session = store::optional(&mut db, "SELECT * FROM sessions WHERE id=?", &[json!(sid)])
             .await?
             .filter(|s| !time::is_expired(&s["expires_at"]))
@@ -283,7 +288,6 @@ impl App {
                 Route::Overview => s.overview(actor).await,
                 Route::Catalog => s.catalog(actor).await,
                 Route::AccountsState => s.account_state(actor).await,
-                Route::DeletionScope(aid) => s.deletion_scope(actor, path_id(aid)?).await,
                 Route::AccountDeletions => self.deletion_list(actor, None).await,
                 Route::StartCandidate(cid) => {
                     s.start_candidate(
@@ -363,64 +367,58 @@ impl App {
             .unwrap_or_else(|| kind.to_owned());
         let key = header(headers, "Idempotency-Key");
         let replay = s.replay(actor, key, &action, &payload).await?;
-        let mut result = if let Some(value) = replay {
-            value
-        } else {
-            let mut prepared = Prepared::default();
-            match kind {
-                "vendor-bill-confirm" => {
-                    prepared.vendor_bill = Some(
-                        s.prepare_vendor_bill(actor, required_entity(entity)?, &payload)
-                            .await?,
-                    );
-                }
-                "settle" => {
-                    prepared = s.prepare_settlement(actor, &payload).await?;
-                }
-                "bill-confirm" => {
-                    prepared.bill = Some(
-                        s.prepare_bill(actor, required_entity(entity)?, &payload)
-                            .await?,
-                    );
-                }
-                "start-confirm" => {
-                    s.sync_selection(
-                        &[json!(required_entity(entity)?)],
-                        &time::now(),
-                        payload["start"]
-                            .as_str()
-                            .map(crate::time::instant)
-                            .transpose()?
-                            .as_deref(),
-                    )
-                    .await?;
-                }
-                "delete-retry"
-                    if payload.get("scope_digest").is_some()
-                        && !s.inventory.refresh(true).await["error"].is_null() =>
-                {
-                    return Err(Error::new(503, "无法核验删除范围，请稍后重试"));
-                }
-                _ => {}
+        if let Some(value) = replay {
+            return Ok(value);
+        }
+        let mut prepared = Prepared::default();
+        match kind {
+            "vendor-bill-confirm" => {
+                prepared.vendor_bill = Some(
+                    s.prepare_vendor_bill(actor, required_entity(entity)?, &payload)
+                        .await?,
+                );
             }
+            "settle" => {
+                prepared = s.prepare_settlement(actor, &payload).await?;
+            }
+            "bill-confirm" => {
+                prepared.bill = Some(
+                    s.prepare_bill(actor, required_entity(entity)?, &payload)
+                        .await?,
+                );
+            }
+            "start-confirm" => {
+                s.sync_selection(
+                    &[json!(required_entity(entity)?)],
+                    &time::now(),
+                    payload["start"]
+                        .as_str()
+                        .map(crate::time::instant)
+                        .transpose()?
+                        .as_deref(),
+                )
+                .await?;
+            }
+            "delete-retry"
+                if payload.get("scope_digest").is_some()
+                    && !s.inventory.refresh(true).await["error"].is_null() =>
+            {
+                return Err(Error::new(503, "无法核验删除范围，请稍后重试"));
+            }
+            _ => {}
+        }
+        let result = if matches!(kind, "void" | "void-vendor") {
+            let _guard = self.deletion_lock.lock().await;
+            self.reconcile_before_void(kind, required_entity(entity)?)
+                .await?;
+            s.mutate(actor, key, &action, &payload, prepared, Some(sid))
+                .await?
+        } else {
             s.mutate(actor, key, &action, &payload, prepared, Some(sid))
                 .await?
         };
-        if kind == "settle" && !array(&result["deletions"]).is_empty() {
-            let ids = array(&result["deletions"])
-                .iter()
-                .map(|j| int(j, "id"))
-                .collect::<Vec<_>>();
-            result["deletions"] = self.deletion_list(actor, Some(&ids)).await?["items"].clone();
+        if (kind == "settle" && !array(&result["deletions"]).is_empty()) || kind == "delete-retry" {
             self.deletion_wake.notify_one();
-        }
-        if kind == "delete-retry" {
-            let items = self
-                .deletion_list(actor, Some(&[required_entity(entity)?]))
-                .await?;
-            // Capture the response before waking the worker, as settlement does above.
-            self.deletion_wake.notify_one();
-            return Ok(items["items"][0].clone());
         }
         Ok(result)
     }
@@ -446,27 +444,45 @@ fn random() -> String {
     rand::rng().fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
 }
-fn params(request: &Request) -> BTreeMap<String, String> {
-    request
-        .uri()
-        .query()
-        .and_then(|s| serde_urlencoded::from_str(s).ok())
-        .unwrap_or_default()
+fn parse_query(raw: Option<&str>) -> Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    let Some(s) = raw.filter(|s| !s.is_empty()) else {
+        return Ok(map);
+    };
+    let pairs: Vec<(String, String)> =
+        serde_urlencoded::from_str(s).map_err(|_| Error::invalid("查询参数格式无效"))?;
+    for (k, v) in pairs {
+        if k.is_empty()
+            || k.contains('\u{fffd}')
+            || v.contains('\u{fffd}')
+            || map.insert(k, v).is_some()
+        {
+            return Err(Error::invalid("查询参数格式无效"));
+        }
+    }
+    Ok(map)
 }
 async fn sso(State(app): State<App>, request: Request) -> Result<Response> {
     app.limiter.sso(app.limiter.request_ip(&request)).await?;
-    app.sso(request.headers(), &params(&request)).await
+    let query = parse_query(request.uri().query())?;
+    app.sso(request.headers(), &query).await
 }
 async fn index(State(app): State<App>) -> Result<Response> {
+    if let Some(html) = &app.index_html {
+        return Ok((
+            [("Content-Type", "text/html; charset=utf-8")],
+            (**html).clone(),
+        )
+            .into_response());
+    }
     let html = tokio::fs::read(app.config.assets.join("index.html"))
         .await
         .map_err(|_| Error::new(503, "界面尚未构建"))?;
     Ok(([("Content-Type", "text/html; charset=utf-8")], html).into_response())
 }
 async fn health(State(app): State<App>) -> Result<Response> {
-    let mut db = app.service.store.read().await?;
-    let synced = store::meta(&mut db, "last_sync").await?;
-    let error = store::meta(&mut db, "sync_error").await?;
+    let mut db = app.service.store.conn().await?;
+    let (synced, error) = app.service.sync_health(&mut db).await?;
     let ok = !synced.is_null() && error.is_null();
     Ok((if ok{StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE},Json(json!({"status":if ok{"ok"}else{"degraded"},"version":crate::VERSION,"revision":app.config.revision,"engine":"rust"}))).into_response())
 }
@@ -484,7 +500,6 @@ enum Route<'a> {
     AccountsState,
     AccountFree(&'a str),
     AccountUpgradePaid(&'a str),
-    DeletionScope(&'a str),
     AccountDeletions,
     DeletionRetry(&'a str),
     DeletionCancel(&'a str),
@@ -545,7 +560,6 @@ impl<'a> Route<'a> {
             ["accounts", "state"] => Self::AccountsState,
             ["accounts", aid, "free"] => Self::AccountFree(aid),
             ["accounts", aid, "upgrade-paid"] => Self::AccountUpgradePaid(aid),
-            ["accounts", aid, "deletion-scope"] => Self::DeletionScope(aid),
             ["account-deletions"] => Self::AccountDeletions,
             ["account-deletions", jid, "retry"] => Self::DeletionRetry(jid),
             ["account-deletions", jid, "cancel"] => Self::DeletionCancel(jid),
@@ -606,7 +620,6 @@ impl<'a> Route<'a> {
             | Self::AuditCsv
             | Self::OperationsStatus
             | Self::AccountsState
-            | Self::DeletionScope(_)
             | Self::AccountDeletions
             | Self::StartCandidate(_)
             | Self::UnmatchedCsv { .. }
@@ -645,10 +658,11 @@ impl<'a> Route<'a> {
     }
 }
 async fn api(State(app): State<App>, request: Request) -> Result<Response> {
-    let _permit = app
-        .requests
-        .try_acquire()
-        .map_err(|_| Error::unavailable())?;
+    let _permit = tokio::time::timeout(Duration::from_secs(5), app.requests.acquire())
+        .await
+        .ok()
+        .and_then(std::result::Result::ok)
+        .ok_or_else(Error::unavailable)?;
     let (parts, raw_body) = request.into_parts();
     let method = parts.method.as_str();
     let raw_path = parts.uri.path();
@@ -658,8 +672,7 @@ async fn api(State(app): State<App>, request: Request) -> Result<Response> {
     };
     if path.ends_with('/') {
         let target = format!(
-            "{}{}{}",
-            app.config.origin,
+            "{}{}",
             raw_path.trim_end_matches('/'),
             parts
                 .uri
@@ -677,11 +690,7 @@ async fn api(State(app): State<App>, request: Request) -> Result<Response> {
             .insert("Allow", HeaderValue::from_static(allow));
         return Ok(response);
     }
-    let query: BTreeMap<String, String> = parts
-        .uri
-        .query()
-        .and_then(|s| serde_urlencoded::from_str(s).ok())
-        .unwrap_or_default();
+    let query = parse_query(parts.uri.query())?;
     let headers = &parts.headers;
     let (actor, sid) = app.authenticate(headers, method != "GET").await?;
     if method != "GET" {

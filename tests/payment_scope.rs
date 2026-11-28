@@ -1,23 +1,9 @@
-use axum::{
-    Json, Router,
-    http::{HeaderMap, StatusCode, header},
-    routing::get,
-};
-use reqwest::{Client, Method};
+mod support;
+
+use axum::http::StatusCode;
 use serde_json::{Value, json};
-use settlement::{
-    config::Config,
-    http::App,
-    json::hash,
-    service::Prepared,
-    store::{all, optional},
-};
-use std::{
-    net::SocketAddr,
-    path::{Path, PathBuf},
-};
-use tempfile::TempDir;
-use tokio::{net::TcpListener, task::JoinHandle};
+use settlement::{http::App, service::Prepared};
+use support::http::{HttpHarness as ApiHarness, Session};
 
 const START: &str = "2025-01-01T00:00:00+00:00";
 const END: &str = "2025-02-01T00:00:00+00:00";
@@ -28,250 +14,6 @@ fn admin() -> Value {
 
 fn payer() -> Value {
     json!({"id":3,"name":"Fixture Payer","role":"user"})
-}
-
-struct Session {
-    cookie: String,
-    csrf: String,
-    user_id: i64,
-}
-
-struct ApiHarness {
-    _temporary: TempDir,
-    fixture_path: PathBuf,
-    app: App,
-    client: Client,
-    base: String,
-    auth_task: Option<JoinHandle<()>>,
-    api_task: Option<JoinHandle<()>>,
-}
-
-impl ApiHarness {
-    async fn new() -> Self {
-        let temporary = TempDir::new().expect("isolated test directory");
-        let fixture_path = temporary.path().join("source.json");
-        std::fs::write(&fixture_path, include_str!("compat/source.json"))
-            .expect("write synthetic source fixture");
-
-        let auth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let auth_address = auth_listener.local_addr().unwrap();
-        let auth_task = tokio::spawn(async move {
-            axum::serve(
-                auth_listener,
-                Router::new().route("/api/v1/auth/me", get(fake_auth)),
-            )
-            .await
-            .unwrap();
-        });
-
-        let mut config = test_config(temporary.path(), fixture_path.clone());
-        config.verify_url = format!("http://{auth_address}");
-        let app = App::new(config).await.expect("isolated app");
-        app.service.sync(true).await.expect("initial fixture sync");
-
-        let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = api_listener.local_addr().unwrap();
-        let router = app
-            .router()
-            .into_make_service_with_connect_info::<SocketAddr>();
-        let api_task = tokio::spawn(async move {
-            axum::serve(api_listener, router).await.unwrap();
-        });
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-
-        Self {
-            _temporary: temporary,
-            fixture_path,
-            app,
-            client,
-            base: format!("http://{address}/settlement/api/v1"),
-            auth_task: Some(auth_task),
-            api_task: Some(api_task),
-        }
-    }
-
-    async fn login(&self, token: &str, user_id: i64) -> Session {
-        let response = self
-            .client
-            .get(format!(
-                "http://{}/settlement/sso/start?token={token}&user_id={user_id}",
-                self.base
-                    .trim_start_matches("http://")
-                    .split('/')
-                    .next()
-                    .unwrap()
-            ))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        let cookie = response
-            .headers()
-            .get(header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
-        let raw = cookie.split_once('=').unwrap().1;
-        let mut db = self.app.service.store.read().await.unwrap();
-        let row = optional(
-            &mut db,
-            "SELECT csrf FROM sessions WHERE id=?",
-            &[json!(hash(raw.as_bytes()))],
-        )
-        .await
-        .unwrap()
-        .expect("SSO session was saved");
-        db.commit().await.unwrap();
-        Session {
-            cookie,
-            csrf: row["csrf"].as_str().unwrap().to_owned(),
-            user_id,
-        }
-    }
-
-    async fn get(&self, session: &Session, path: &str) -> (StatusCode, Value) {
-        self.request(Method::GET, session, path, None, None).await
-    }
-
-    async fn post(
-        &self,
-        session: &Session,
-        path: &str,
-        body: &Value,
-        key: &str,
-    ) -> (StatusCode, Value) {
-        self.request(Method::POST, session, path, Some(body), Some(key))
-            .await
-    }
-
-    async fn request(
-        &self,
-        method: Method,
-        session: &Session,
-        path: &str,
-        body: Option<&Value>,
-        key: Option<&str>,
-    ) -> (StatusCode, Value) {
-        let mut request = self
-            .client
-            .request(method, format!("{}{}", self.base, path))
-            .header(header::COOKIE, &session.cookie)
-            .header(header::ORIGIN, "https://example.invalid")
-            .header("X-Settlement-User", session.user_id.to_string());
-        if let Some(key) = key {
-            request = request
-                .header("X-CSRF-Token", &session.csrf)
-                .header("Idempotency-Key", key)
-                .json(body.expect("write requests include a JSON body"));
-        }
-        let response = request.send().await.unwrap();
-        let status = response.status();
-        let bytes = response.bytes().await.unwrap();
-        let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
-        (status, value)
-    }
-
-    async fn rows(&self, table: &str) -> Vec<Value> {
-        assert!(
-            [
-                "cycles",
-                "settlements",
-                "orders",
-                "netting_payments",
-                "account_deletions",
-                "rust_deletion_scopes",
-                "rust_payment_notes"
-            ]
-            .contains(&table)
-        );
-        let mut db = self.app.service.store.read().await.unwrap();
-        let rows = all(
-            &mut db,
-            &format!("SELECT * FROM {table} ORDER BY rowid"),
-            &[],
-        )
-        .await
-        .unwrap();
-        db.commit().await.unwrap();
-        rows
-    }
-
-    fn write_source(&self, source: &Value) {
-        std::fs::write(&self.fixture_path, serde_json::to_vec(source).unwrap())
-            .expect("write synthetic source fixture");
-    }
-
-    async fn restart_ledger(&mut self) -> App {
-        if let Some(task) = self.api_task.take() {
-            task.abort();
-            let _ = task.await;
-        }
-        if let Some(task) = self.auth_task.take() {
-            task.abort();
-            let _ = task.await;
-        }
-        let directory = self._temporary.path().to_owned();
-        self.app.service.source.close().await;
-        self.app.service.store.close().await;
-        App::new(test_config(&directory, self.fixture_path.clone()))
-            .await
-            .expect("reopen isolated ledger")
-    }
-}
-
-impl Drop for ApiHarness {
-    fn drop(&mut self) {
-        if let Some(task) = &self.api_task {
-            task.abort();
-        }
-        if let Some(task) = &self.auth_task {
-            task.abort();
-        }
-    }
-}
-
-fn test_config(directory: &Path, fixture: PathBuf) -> Config {
-    Config {
-        data_dir: directory.join("data"),
-        source_url: String::new(),
-        fixture: Some(fixture),
-        origin: "https://example.invalid".to_owned(),
-        verify_url: "http://127.0.0.1:1".to_owned(),
-        bind: "127.0.0.1:0".parse().unwrap(),
-        background: false,
-        read_only: false,
-        external_writes: false,
-        test: true,
-        revision: "payment-scope-test".to_owned(),
-        assets: directory.join("assets"),
-    }
-}
-
-async fn fake_auth(headers: HeaderMap) -> (StatusCode, Json<Value>) {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    let (id, username, role) = match token {
-        "Bearer fixture-admin-token" => (1, "Fixture Admin", "admin"),
-        "Bearer fixture-creditor-token" => (2, "Fixture Creditor", "user"),
-        "Bearer fixture-payer-token" => (3, "Fixture Payer", "user"),
-        "Bearer fixture-other-token" => (4, "Fixture Other", "user"),
-        "Bearer fixture-stranger-token" => (5, "Fixture Stranger", "user"),
-        _ => return (StatusCode::UNAUTHORIZED, Json(json!({"code":1}))),
-    };
-    (
-        StatusCode::OK,
-        Json(json!({"code":0,"data":{"id":id,"username":username,"role":role,"status":"active"}})),
-    )
 }
 
 async fn create_expense(
@@ -537,153 +279,50 @@ async fn payment_memos_validate_permissions_idempotency_immutability_and_reopen(
 }
 
 #[tokio::test]
-async fn deletion_scope_is_root_family_scoped_and_rejects_stale_settlement_before_queueing() {
-    let web = ApiHarness::new().await;
+async fn deletion_scope_route_is_retired_while_one_step_delete_retry_and_pre_upgrade_scope_work() {
+    let web = ApiHarness::with_config(support::legacy::fixture_data(), true, |cfg| {
+        cfg.external_writes = true;
+    })
+    .await;
     let admin_session = web.login("fixture-admin-token", 1).await;
     let payer_session = web.login("fixture-payer-token", 3).await;
 
-    let (scope_status, scope) = web
+    let (scope_status, _) = web
         .get(&admin_session, "/accounts/100/deletion-scope")
         .await;
-    assert_eq!(scope_status, StatusCode::OK);
-    let targets = scope["targets"].as_array().unwrap();
-    assert_eq!(
-        targets
-            .iter()
-            .map(|target| target["id"].as_i64().unwrap())
-            .collect::<Vec<_>>(),
-        [100, 101, 102]
-    );
-    assert_eq!(targets[0]["shadow"], false);
-    assert!(targets[1..].iter().all(|target| target["shadow"] == true));
-    let (other_scope_status, other_scope) = web
-        .get(&admin_session, "/accounts/200/deletion-scope")
-        .await;
-    assert_eq!(other_scope_status, StatusCode::OK);
-    assert_eq!(other_scope["targets"].as_array().unwrap().len(), 1);
-    assert_eq!(other_scope["targets"][0]["id"], 200);
+    assert_eq!(scope_status, StatusCode::NOT_FOUND);
     let (user_status, _) = web
         .get(&payer_session, "/accounts/100/deletion-scope")
         .await;
-    assert_eq!(user_status, StatusCode::FORBIDDEN);
+    assert_eq!(user_status, StatusCode::NOT_FOUND);
 
-    let cycle = create_cycle(&web.app, 100, "stale-scope-cycle").await;
+    let cycle = create_cycle(&web.app, 100, "one-step-delete-cycle").await;
     let cycle_id = cycle["id"].as_i64().unwrap();
-    let cycle_key = cycle_id.to_string();
-    let preview = cycle_preview(&web, &admin_session, cycle_id, "stale-scope-preview").await;
-    let (noncanonical_status, _) = web
-        .post(
-            &admin_session,
-            "/settlements",
-            &json!({
-                "preview_id":preview["id"],"renewals":[],"delete_cycle_ids":[cycle_id],
-                "delete_scopes":{(format!("0{cycle_id}")):scope["digest"]}
-            }),
-            "noncanonical-scope-cycle-id",
-        )
-        .await;
-    assert_eq!(noncanonical_status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(web.rows("settlements").await.len(), 0);
-
-    let mut source: Value =
-        serde_json::from_slice(&std::fs::read(&web.fixture_path).unwrap()).unwrap();
-    source["accounts"].as_array_mut().unwrap().push(json!({
-        "id":103,"name":"Fixture child 103","platform":"openai","status":"active",
-        "deleted":false,"parent_account_id":100,"created_at":"2025-01-01T00:00:00+00:00"
-    }));
-    web.write_source(&source);
-    web.app
-        .service
-        .sync(true)
-        .await
-        .expect("sync newly observed shadow account");
-
-    let stale_payload = json!({
-        "preview_id":preview["id"],
-        "renewals":[],
-        "delete_cycle_ids":[cycle_id],
-        "delete_scopes":{(cycle_key.clone()):scope["digest"]}
-    });
-    let (stale_status, stale_result) = web
-        .post(
-            &admin_session,
-            "/settlements",
-            &stale_payload,
-            "stale-scope-settle",
-        )
-        .await;
-    assert_eq!(
-        stale_status,
-        StatusCode::CONFLICT,
-        "stale scope response: {stale_result}"
-    );
-    assert_eq!(web.rows("settlements").await.len(), 0);
-    assert_eq!(web.rows("account_deletions").await.len(), 0);
-    assert_eq!(web.rows("orders").await.len(), 0);
-    assert_eq!(web.rows("cycles").await[0]["status"], "open");
-    assert!(!web.app.config.external_writes);
-    web.app
-        .pending_deletions()
-        .await
-        .expect("external deletion is disabled in test config");
-    assert_eq!(web.rows("account_deletions").await.len(), 0);
-}
-
-#[tokio::test]
-async fn explicit_deletion_scope_is_saved_and_retry_can_reconfirm_while_legacy_requests_still_work()
-{
-    let web = ApiHarness::new().await;
-    let admin_session = web.login("fixture-admin-token", 1).await;
-    let (scope_status, scope) = web
-        .get(&admin_session, "/accounts/100/deletion-scope")
-        .await;
-    assert_eq!(scope_status, StatusCode::OK);
-
-    let cycle = create_cycle(&web.app, 100, "confirmed-delete-cycle").await;
-    let cycle_id = cycle["id"].as_i64().unwrap();
-    let preview = cycle_preview(&web, &admin_session, cycle_id, "confirmed-delete-preview").await;
-    let cycle_key = cycle_id.to_string();
+    let preview = cycle_preview(&web, &admin_session, cycle_id, "one-step-delete-preview").await;
     let payload = json!({
-        "preview_id":preview["id"],"renewals":[],"delete_cycle_ids":[cycle_id],
-        "delete_scopes":{(cycle_key):scope["digest"]}
+        "preview_id": preview["id"],
+        "renewals": [],
+        "delete_cycle_ids": [cycle_id]
     });
     let (status, result) = web
-        .post(
-            &admin_session,
-            "/settlements",
-            &payload,
-            "confirmed-delete-settle",
-        )
+        .post(&admin_session, "/settlements", &payload, "one-step-settle")
         .await;
     assert_eq!(status, StatusCode::OK, "settlement response: {result}");
     let job_id = result["deletions"][0]["id"].as_i64().unwrap();
     assert_eq!(result["deletions"][0]["status"], "queued");
-    assert_eq!(web.rows("settlements").await.len(), 1);
-    let saved_scope = web
-        .rows("rust_deletion_scopes")
-        .await
-        .into_iter()
-        .find(|row| row["deletion_id"] == job_id)
-        .expect("confirmed deletion scope was saved");
-    assert_eq!(saved_scope["digest"], scope["digest"]);
-    assert_eq!(
-        serde_json::from_str::<Value>(saved_scope["snapshot"].as_str().unwrap()).unwrap(),
-        scope
-    );
-    assert!(!web.app.config.external_writes);
-    web.app
-        .pending_deletions()
-        .await
-        .expect("queued job cannot call upstream in test config");
-    assert_eq!(web.rows("account_deletions").await[0]["status"], "queued");
+    assert!(web.rows("rust_deletion_scopes").await.is_empty());
 
+    // Simulate a pre-upgrade `rust_deletion_scopes` row saved before v0.14.0, then add a shadow child.
     let mut db = web.app.service.store.write().await.unwrap();
-    sqlx::query("UPDATE account_deletions SET status='failed' WHERE id=?")
+    sqlx::query("INSERT INTO rust_deletion_scopes(deletion_id,digest,snapshot) VALUES(?,?,?)")
         .bind(job_id)
+        .bind("pre-upgrade-stale-digest")
+        .bind("{\"digest\":\"pre-upgrade-stale-digest\",\"targets\":[]}")
         .execute(&mut *db)
         .await
         .unwrap();
     db.commit().await.unwrap();
+
     let mut source: Value =
         serde_json::from_slice(&std::fs::read(&web.fixture_path).unwrap()).unwrap();
     source["accounts"].as_array_mut().unwrap().push(json!({
@@ -696,105 +335,435 @@ async fn explicit_deletion_scope_is_saved_and_retry_can_reconfirm_while_legacy_r
         .sync(true)
         .await
         .expect("sync newly observed shadow account");
-    let (current_status, current_scope) = web
-        .get(&admin_session, "/accounts/100/deletion-scope")
-        .await;
-    assert_eq!(current_status, StatusCode::OK);
-    assert_ne!(current_scope["digest"], scope["digest"]);
 
+    web.app
+        .pending_deletions()
+        .await
+        .expect("pre-upgrade scope mismatch fails job safely without panicking");
+    let failed_job = &web.rows("account_deletions").await[0];
+    assert_eq!(failed_job["status"], "failed");
+    assert!(
+        failed_job["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("删除范围已变化"),
+        "unexpected error: {failed_job}"
+    );
+    let failed_version = failed_job["version"].as_i64().unwrap();
+
+    // One-step retry without `scope_digest` clears the pre-upgrade scope row and re-queues cleanly,
+    // and repeating with the same Idempotency-Key replays the cached response without version drift.
     let retry_path = format!("/account-deletions/{job_id}/retry");
-    let (stale_retry_status, _) = web
-        .post(
-            &admin_session,
-            &retry_path,
-            &json!({"version":1}),
-            "retry-old-scope",
-        )
-        .await;
-    assert_eq!(stale_retry_status, StatusCode::CONFLICT);
-    assert_eq!(web.rows("account_deletions").await[0]["status"], "failed");
     let (retry_status, retried) = web
         .post(
             &admin_session,
             &retry_path,
-            &json!({"version":1,"scope_digest":current_scope["digest"]}),
-            "retry-confirm-new-scope",
+            &json!({"version": failed_version}),
+            "one-step-retry",
         )
         .await;
     assert_eq!(retry_status, StatusCode::OK, "retry response: {retried}");
     assert_eq!(retried["status"], "queued");
-    let updated_scope = web
-        .rows("rust_deletion_scopes")
-        .await
-        .into_iter()
-        .find(|row| row["deletion_id"] == job_id)
-        .unwrap();
-    assert_eq!(updated_scope["digest"], current_scope["digest"]);
-    let updated_snapshot: Value =
-        serde_json::from_str(updated_scope["snapshot"].as_str().unwrap()).unwrap();
     assert!(
-        updated_snapshot["targets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|target| target["id"] == 103)
+        web.rows("rust_deletion_scopes").await.is_empty(),
+        "stale pre-upgrade scope row is cleared on explicit admin retry"
     );
-    web.app
-        .pending_deletions()
-        .await
-        .expect("reconfirmed retry remains queued without external writes");
-    assert_eq!(web.rows("account_deletions").await[0]["status"], "queued");
 
-    let legacy_cycle = create_cycle(&web.app, 200, "legacy-delete-cycle").await;
-    let legacy_cycle_id = legacy_cycle["id"].as_i64().unwrap();
-    let legacy_preview = cycle_preview(
-        &web,
-        &admin_session,
-        legacy_cycle_id,
-        "legacy-delete-preview",
-    )
-    .await;
-    let legacy_payload = json!({"preview_id":legacy_preview["id"],"renewals":[],"delete_cycle_ids":[legacy_cycle_id]});
-    let (legacy_status, legacy_result) = web
+    let (replay_status, replayed) = web
         .post(
             &admin_session,
-            "/settlements",
-            &legacy_payload,
-            "legacy-delete-settle",
+            &retry_path,
+            &json!({"version": failed_version}),
+            "one-step-retry",
         )
         .await;
+    assert_eq!(replay_status, StatusCode::OK);
+    assert_eq!(replayed, retried);
+}
+
+#[tokio::test]
+async fn verify_offline_creates_no_audit_spam_multi_session_falls_back_and_void_reconciles_external_deletion()
+ {
+    use axum::{
+        Json, Router,
+        extract::{Path as AxumPath, State},
+        http::{HeaderMap, header},
+        routing::get,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    #[derive(Clone)]
+    struct UpstreamState {
+        fixture_path: std::path::PathBuf,
+        expire_first_token: Arc<AtomicBool>,
+        delete_200_calls: Arc<AtomicUsize>,
+    }
+
+    async fn upstream_auth(
+        State(state): State<UpstreamState>,
+        headers: HeaderMap,
+    ) -> (StatusCode, Json<Value>) {
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        match token {
+            "Bearer expired-admin-token" if !state.expire_first_token.load(Ordering::SeqCst) => (
+                StatusCode::OK,
+                Json(
+                    json!({"code":0,"data":{"id":1,"username":"Fixture Admin","role":"admin","status":"active"}}),
+                ),
+            ),
+            "Bearer valid-admin-token" => (
+                StatusCode::OK,
+                Json(
+                    json!({"code":0,"data":{"id":1,"username":"Fixture Admin","role":"admin","status":"active"}}),
+                ),
+            ),
+            _ => (StatusCode::UNAUTHORIZED, Json(json!({"code": 1}))),
+        }
+    }
+
+    async fn upstream_delete_account(
+        State(state): State<UpstreamState>,
+        headers: HeaderMap,
+        AxumPath(id): AxumPath<i64>,
+    ) -> (StatusCode, Json<Value>) {
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if token != "Bearer valid-admin-token" {
+            return (StatusCode::UNAUTHORIZED, Json(json!({"code": 401})));
+        }
+        if id == 200 {
+            state.delete_200_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut source: Value =
+            serde_json::from_slice(&std::fs::read(&state.fixture_path).unwrap()).unwrap();
+        for account in source["accounts"].as_array_mut().unwrap() {
+            if account["id"] == id {
+                account["deleted"] = json!(true);
+            }
+        }
+        std::fs::write(&state.fixture_path, serde_json::to_vec(&source).unwrap()).unwrap();
+        (StatusCode::OK, Json(json!({"code": 0})))
+    }
+
+    let shared_path = Arc::new(std::sync::Mutex::new(std::path::PathBuf::new()));
+    let expire_first_token = Arc::new(AtomicBool::new(false));
+    let delete_200_calls = Arc::new(AtomicUsize::new(0));
+    let router = Router::new()
+        .route(
+            "/api/v1/auth/me",
+            get({
+                let path_holder = shared_path.clone();
+                let expire_flag = expire_first_token.clone();
+                let calls_flag = delete_200_calls.clone();
+                move |headers| {
+                    let st = UpstreamState {
+                        fixture_path: path_holder.lock().unwrap().clone(),
+                        expire_first_token: expire_flag.clone(),
+                        delete_200_calls: calls_flag.clone(),
+                    };
+                    upstream_auth(State(st), headers)
+                }
+            }),
+        )
+        .route(
+            "/api/v1/admin/accounts/{id}",
+            axum::routing::delete({
+                let path_holder = shared_path.clone();
+                let expire_flag = expire_first_token.clone();
+                let calls_flag = delete_200_calls.clone();
+                move |headers, id| {
+                    let st = UpstreamState {
+                        fixture_path: path_holder.lock().unwrap().clone(),
+                        expire_first_token: expire_flag.clone(),
+                        delete_200_calls: calls_flag.clone(),
+                    };
+                    upstream_delete_account(State(st), headers, id)
+                }
+            }),
+        );
+
+    let web =
+        ApiHarness::with_upstream_router(support::legacy::fixture_data(), true, router, |cfg| {
+            *shared_path.lock().unwrap() = cfg.fixture.clone().unwrap();
+            cfg.external_writes = true;
+        })
+        .await;
+
+    let session_expired = web.login("expired-admin-token", 1).await;
+    let session_valid = web.login("valid-admin-token", 1).await;
+
+    // 1. Multi-session fallback: settle cycle 200 with session_expired, then expire its upstream token.
+    let c200 = create_cycle(&web.app, 200, "fallback-cycle-200").await["id"]
+        .as_i64()
+        .unwrap();
+    let p200 = cycle_preview(&web, &session_expired, c200, "fallback-preview-200").await;
+    let (s200_status, s200_res) = web
+        .post(
+            &session_expired,
+            "/settlements",
+            &json!({"preview_id": p200["id"], "renewals": [], "delete_cycle_ids": [c200]}),
+            "fallback-settle-200",
+        )
+        .await;
+    assert_eq!(s200_status, StatusCode::OK);
+    let job_200 = s200_res["deletions"][0]["id"].as_i64().unwrap();
+
+    expire_first_token.store(true, Ordering::SeqCst);
+    web.app.pending_deletions().await.unwrap();
+    let row_200 = web
+        .rows("account_deletions")
+        .await
+        .into_iter()
+        .find(|r| r["id"] == job_200)
+        .unwrap();
     assert_eq!(
-        legacy_status,
-        StatusCode::OK,
-        "legacy settlement: {legacy_result}"
+        row_200["status"], "done",
+        "delete_upstream falls back to another active session of the same admin actor: {row_200}"
     );
-    let legacy_job_id = legacy_result["deletions"][0]["id"].as_i64().unwrap();
-    assert!(
-        web.rows("rust_deletion_scopes")
-            .await
-            .iter()
-            .all(|row| row["deletion_id"] != legacy_job_id)
-    );
-    let mut db = web.app.service.store.write().await.unwrap();
-    sqlx::query("UPDATE account_deletions SET status='failed' WHERE id=?")
-        .bind(legacy_job_id)
+    assert_eq!(delete_200_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Offline verify zero-audit-spam: put account 100 job into 'verify' while inventory source is unreachable ("unknown").
+    let c100 = create_cycle(&web.app, 100, "verify-race-cycle-100").await["id"]
+        .as_i64()
+        .unwrap();
+    let p100 = cycle_preview(&web, &session_valid, c100, "verify-race-preview-100").await;
+    let (s100_status, s100_res) = web
+        .post(
+            &session_valid,
+            "/settlements",
+            &json!({"preview_id": p100["id"], "renewals": [], "delete_cycle_ids": [c100]}),
+            "verify-race-settle-100",
+        )
+        .await;
+    assert_eq!(s100_status, StatusCode::OK);
+    let job_100 = s100_res["deletions"][0]["id"].as_i64().unwrap();
+
+    {
+        let mut db = web.app.service.store.write().await.unwrap();
+        sqlx::query(
+            "UPDATE account_deletions SET status='verify',error='确认超时，等待核验' WHERE id=?",
+        )
+        .bind(job_100)
         .execute(&mut *db)
         .await
         .unwrap();
-    db.commit().await.unwrap();
-    let legacy_retry_path = format!("/account-deletions/{legacy_job_id}/retry");
-    let (legacy_retry_status, legacy_retry) = web
+        db.commit().await.unwrap();
+    }
+    let valid_source_bytes = std::fs::read(&web.fixture_path).unwrap();
+    std::fs::write(&web.fixture_path, b"not-valid-json").unwrap();
+    let before_audit_len = web.rows("audit").await.len();
+    let before_version = web
+        .rows("account_deletions")
+        .await
+        .into_iter()
+        .find(|r| r["id"] == job_100)
+        .unwrap()["version"]
+        .as_i64()
+        .unwrap();
+
+    for _ in 0..3 {
+        web.app.pending_deletions().await.unwrap();
+    }
+    let after_offline = web
+        .rows("account_deletions")
+        .await
+        .into_iter()
+        .find(|r| r["id"] == job_100)
+        .unwrap();
+    assert_eq!(after_offline["status"], "verify");
+    assert_eq!(
+        after_offline["version"].as_i64().unwrap(),
+        before_version,
+        "offline verify must not bump version on every poll"
+    );
+    assert_eq!(
+        web.rows("audit").await.len(),
+        before_audit_len,
+        "offline verify must not spam duplicate audit rows"
+    );
+
+    // 3. Void vs external deletion race: upstream source shows account 100 & shadows deleted while job is still 'verify'.
+    let mut deleted_source: Value = serde_json::from_slice(&valid_source_bytes).unwrap();
+    for account in deleted_source["accounts"].as_array_mut().unwrap() {
+        if [100, 101, 102].contains(&account["id"].as_i64().unwrap_or(0)) {
+            account["deleted"] = json!(true);
+        }
+    }
+    web.write_source(&deleted_source);
+    let c100_version = web
+        .rows("cycles")
+        .await
+        .into_iter()
+        .find(|c| c["id"] == c100)
+        .unwrap()["version"]
+        .as_i64()
+        .unwrap();
+    let (void_status, void_res) = web
         .post(
-            &admin_session,
-            &legacy_retry_path,
-            &json!({"version":1}),
-            "legacy-retry-without-scope",
+            &session_valid,
+            &format!("/settlements/{c100}/void"),
+            &json!({"version": c100_version}),
+            "void-reconciles-verify-100",
         )
         .await;
     assert_eq!(
-        legacy_retry_status,
+        void_status,
         StatusCode::OK,
-        "legacy retry: {legacy_retry}"
+        "void reconciles already-deleted verify job instead of 409 deadlock: {void_res}"
     );
-    assert_eq!(legacy_retry["status"], "queued");
+    let reconciled_100 = web
+        .rows("account_deletions")
+        .await
+        .into_iter()
+        .find(|r| r["id"] == job_100)
+        .unwrap();
+    assert_eq!(reconciled_100["status"], "done");
+    assert_eq!(
+        web.rows("cycles")
+            .await
+            .into_iter()
+            .find(|c| c["id"] == c100)
+            .unwrap()["status"],
+        "open"
+    );
+}
+
+#[tokio::test]
+async fn deleted_account_retains_open_cycle_and_history_while_http_hardening_holds() {
+    let web = ApiHarness::new().await;
+    let admin_session = web.login("fixture-admin-token", 1).await;
+
+    // 1. HTTP hardening: malformed query -> 422; trailing slash -> relative redirect; start-confirm without source_usage_id.
+    let (bad_percent_status, _) = web.get(&admin_session, "/orders?scope=mine&bad=%FF").await;
+    assert_eq!(bad_percent_status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (dup_key_status, _) = web
+        .get(&admin_session, "/orders?scope=mine&scope=all")
+        .await;
+    assert_eq!(dup_key_status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (bad_limit_status, _) = web.get(&admin_session, "/audit?limit=not-an-int").await;
+    assert_eq!(bad_limit_status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let slash_resp = web.raw_get(Some(&admin_session), "/overview/?x=1").await;
+    assert!(slash_resp.status().is_redirection());
+    let location = slash_resp
+        .headers()
+        .get(axum::http::header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(location, "/settlement/api/v1/overview?x=1");
+
+    let (est_status, est_cycle) = web
+        .post(
+            &admin_session,
+            "/cycles",
+            &json!({
+                "account_id": 200,
+                "name": "Date estimate 200",
+                "cost": "5.00",
+                "creditor_id": 2,
+                "start": "2025-01-01T00:00:00+00:00",
+                "start_mode": "date_estimate"
+            }),
+            "create-est-200",
+        )
+        .await;
+    assert_eq!(est_status, StatusCode::OK);
+    let est_id = est_cycle["id"].as_i64().unwrap();
+    let (confirm_status, _) = web
+        .post(
+            &admin_session,
+            &format!("/cycles/{est_id}/start-confirm"),
+            &json!({
+                "version": 1,
+                "start": "2025-01-01T00:00:00+00:00",
+                "method": "first_usage_after"
+            }),
+            "confirm-without-source-usage-id",
+        )
+        .await;
+    assert_eq!(confirm_status, StatusCode::OK);
+
+    // 2. Deleted-account financial retention: open cycle stays in overview & settles cleanly; settled cycle stays in history & voids.
+    let c100 = create_cycle(&web.app, 100, "deleted-open-100").await["id"]
+        .as_i64()
+        .unwrap();
+    let mut source: Value =
+        serde_json::from_slice(&std::fs::read(&web.fixture_path).unwrap()).unwrap();
+    for account in source["accounts"].as_array_mut().unwrap() {
+        if account["id"] == 100 {
+            account["deleted"] = json!(true);
+        }
+    }
+    web.write_source(&source);
+    web.app.service.sync(true).await.unwrap();
+
+    let (ov_status, overview) = web.get(&admin_session, "/overview").await;
+    assert_eq!(ov_status, StatusCode::OK);
+    assert!(overview["unread_count"].is_i64());
+    let acc_100 = overview["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == 100)
+        .expect("deleted account with open cycle must remain visible in overview");
+    assert_eq!(acc_100["deleted"], true);
+    assert_eq!(acc_100["cycle"]["id"], c100);
+
+    // Settling with delete_cycle_ids containing an already-deleted account skips duplicate deletion queueing idempotently.
+    let p100 = cycle_preview(&web, &admin_session, c100, "deleted-preview-100").await;
+    let (settle_status, settle_res) = web
+        .post(
+            &admin_session,
+            "/settlements",
+            &json!({"preview_id": p100["id"], "renewals": [], "delete_cycle_ids": [c100]}),
+            "deleted-settle-100",
+        )
+        .await;
+    assert_eq!(settle_status, StatusCode::OK);
+    assert!(
+        settle_res
+            .get("deletions")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty),
+        "already-deleted account must not queue a duplicate account_deletions row"
+    );
+    assert!(web.rows("account_deletions").await.is_empty());
+
+    // Once settled (no open cycle), deleted account leaves active overview but stays in /history and can be voided.
+    let (_, overview_after) = web.get(&admin_session, "/overview").await;
+    assert!(
+        overview_after["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["id"] != 100)
+    );
+    let (_, history) = web.get(&admin_session, "/history").await;
+    let hist_100 = history["cycles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == c100)
+        .expect("settled cycle of deleted account remains in history");
+    assert_eq!(hist_100["status"], "settled");
+    let sid_100 = hist_100["settlement_id"].as_i64().unwrap();
+
+    let (void_status, _) = web
+        .post(
+            &admin_session,
+            &format!("/settlements/{sid_100}/void"),
+            &json!({}),
+            "deleted-void-100",
+        )
+        .await;
+    assert_eq!(void_status, StatusCode::OK);
 }

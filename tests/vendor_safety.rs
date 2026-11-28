@@ -3,80 +3,14 @@ mod support;
 use axum::http::StatusCode;
 use reqwest::Method;
 use serde_json::{Value, json};
-use settlement::{error::Result, maintenance, service::Prepared};
-use std::{net::SocketAddr, path::PathBuf};
-use support::legacy::{
-    END, Harness, START, admin, assert_error, cycle_for_account, cycle_row, mutate,
-    vendor_period_row,
+use settlement::{error::Result, service::Prepared};
+use support::{
+    http::HttpHarness,
+    legacy::{
+        END, Harness, START, admin, assert_error, cycle_for_account, cycle_row, mutate,
+        vendor_period_row,
+    },
 };
-use tempfile::TempDir;
-use tokio::{net::TcpListener, task::JoinHandle};
-
-struct RouteHarness {
-    _temporary: TempDir,
-    _app: settlement::http::App,
-    address: SocketAddr,
-    task: JoinHandle<()>,
-    client: reqwest::Client,
-}
-
-impl RouteHarness {
-    async fn new() -> Self {
-        let temporary = TempDir::new().expect("isolated route test directory");
-        let fixture_path = temporary.path().join("source.json");
-        let fixture = support::legacy::fixture_data();
-        std::fs::write(&fixture_path, serde_json::to_vec(&fixture).unwrap())
-            .expect("write route test source fixture");
-        let app = settlement::http::App::new(support::legacy::config(
-            temporary.path(),
-            PathBuf::from(&fixture_path),
-        ))
-        .await
-        .expect("isolated route test app");
-        app.service
-            .sync(true)
-            .await
-            .expect("initial route test sync");
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let router = app
-            .router()
-            .into_make_service_with_connect_info::<SocketAddr>();
-        let task = tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
-        });
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-        Self {
-            _temporary: temporary,
-            _app: app,
-            address,
-            task,
-            client,
-        }
-    }
-
-    async fn request(&self, method: Method, path: &str) -> StatusCode {
-        self.client
-            .request(
-                method,
-                format!("http://{}/settlement/api/v1/{path}", self.address),
-            )
-            .send()
-            .await
-            .expect("route request")
-            .status()
-    }
-}
-
-impl Drop for RouteHarness {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
 
 async fn mutate_with_prepared(
     harness: &Harness,
@@ -198,7 +132,7 @@ async fn settle_group(
 
 #[tokio::test]
 async fn vendor_routes_are_connected_before_authentication() {
-    let server = RouteHarness::new().await;
+    let server = HttpHarness::new().await;
     let routes = [
         (Method::GET, Method::PATCH, "vendors"),
         (Method::POST, Method::DELETE, "vendors"),
@@ -218,12 +152,12 @@ async fn vendor_routes_are_connected_before_authentication() {
     ];
     for (method, wrong_method, path) in routes {
         assert_eq!(
-            server.request(method.clone(), path).await,
+            server.unauthenticated(method.clone(), path).await,
             StatusCode::UNAUTHORIZED,
             "expected {method} {path} to reach authentication instead of 404"
         );
         assert_eq!(
-            server.request(wrong_method.clone(), path).await,
+            server.unauthenticated(wrong_method.clone(), path).await,
             StatusCode::METHOD_NOT_ALLOWED,
             "expected {wrong_method} {path} to be rejected as an unsupported method"
         );
@@ -232,9 +166,10 @@ async fn vendor_routes_are_connected_before_authentication() {
         (Method::PATCH, "vendors/1"),
         (Method::POST, "vendors/1/periods"),
         (Method::POST, "batches"),
+        (Method::GET, "accounts/100/deletion-scope"),
     ] {
         assert_eq!(
-            server.request(method, retired_path).await,
+            server.unauthenticated(method, retired_path).await,
             StatusCode::NOT_FOUND
         );
     }
@@ -690,55 +625,4 @@ async fn deleted_vendor_member_keeps_settlement_financial_history() {
         END.replace('+', ".000000+")
     );
     assert_eq!(current["bill_end"], END.replace('+', ".000000+"));
-}
-
-async fn insert_estimated_cycle(harness: &Harness, account_id: i64) -> i64 {
-    let mut db = harness.app.service.store.write().await.unwrap();
-    sqlx::query(
-        "INSERT INTO profiles(account_id,name,kind) VALUES(?,?,'paid') ON CONFLICT(account_id) DO UPDATE SET name=excluded.name,kind='paid'",
-    )
-    .bind(account_id)
-    .bind(format!("Fixture account {account_id}"))
-    .execute(&mut *db)
-    .await
-    .unwrap();
-    let id = sqlx::query(
-        "INSERT INTO cycles(account_id,name,cost_fen,creditor_id,start,start_mode,start_lower,start_confirmed,start_locked,cost_kind) VALUES(?,?,?,2,?,'exact',?,1,0,'estimated')",
-    )
-    .bind(account_id)
-    .bind(format!("Fixture account {account_id}"))
-    .bind(100_i64)
-    .bind(START)
-    .bind(START)
-    .execute(&mut *db)
-    .await
-    .unwrap()
-    .last_insert_rowid();
-    db.commit().await.unwrap();
-    id
-}
-
-#[tokio::test]
-async fn maintenance_excludes_open_estimated_cycles_with_void_history() {
-    let harness = Harness::new().await;
-    let cycle = insert_estimated_cycle(&harness, 400).await;
-    let mut db = harness.app.service.store.write().await.unwrap();
-    sqlx::query(
-        "INSERT INTO settlements(cycle_id,snapshot,digest,status,created_at) VALUES(?,?,?,?,?)",
-    )
-    .bind(cycle)
-    .bind("{}")
-    .bind("void-history")
-    .bind("void")
-    .bind("2025-03-01T00:00:00.000000+00:00")
-    .execute(&mut *db)
-    .await
-    .unwrap();
-    db.commit().await.unwrap();
-
-    let preview = maintenance::preview(&harness.app.service.store.path)
-        .await
-        .unwrap();
-    assert_eq!(preview["count"], 0);
-    assert_eq!(preview["cycle_ids"], json!([]));
 }

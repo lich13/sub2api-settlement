@@ -3,7 +3,8 @@ mod support;
 use serde_json::{Value, json};
 use settlement::{error::Result, input as input_contract, service::Prepared, store};
 use support::legacy::{
-    END, Harness, START, admin, assert_error, cycle_for_account, mutate, vendor_period_row,
+    END, Harness, START, admin, assert_error, cycle_for_account, cycle_row, mutate, payer,
+    vendor_period_row,
 };
 
 async fn create_group(harness: &Harness, account_ids: &[i64], key: &str) -> Value {
@@ -784,13 +785,20 @@ async fn failed_member_deletion_stays_excluded_from_later_group_renewal() {
         .find(|v| v["id"] == vendor["id"])
         .cloned()
         .unwrap();
-    let current_member = current["current_members"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|member| member["account_id"] == 200)
-        .expect("deleted member remains in current group view");
-    assert_eq!(current_member["renewal_excluded"], 1);
+    assert_eq!(
+        current["current_members"].as_array().unwrap().len(),
+        1,
+        "member queued for deletion is unbound from current_members"
+    );
+    assert_eq!(current["current_members"][0]["account_id"], 100);
+    assert!(
+        current["periods"][0]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|member| member["account_id"] == 200),
+        "historical vendor_period_members retains the deleted member"
+    );
     let renewed = mutate(
         &harness,
         "group-delete-renew",
@@ -956,4 +964,321 @@ async fn empty_vendor_create_is_rejected_and_settled_append_then_archive_release
     let archived = view["vendors"].as_array().unwrap().first().unwrap();
     assert!(archived["archived_at"].is_string());
     assert!(archived["current_members"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn vendor_group_settles_directly_on_local_consumption_writes_back_member_cost_and_resets_manual_basis()
+ {
+    let mut source = support::legacy::fixture_data();
+    source["accounts"].as_array_mut().unwrap().push(json!({
+        "id": 600,
+        "name": "Fixture zero usage 600",
+        "platform": "openai",
+        "status": "active",
+        "deleted": false,
+        "parent_account_id": null,
+        "created_at": "2024-12-01T00:00:00+00:00"
+    }));
+    let harness = Harness::with_fixture(source).await;
+    // Account 100 and 200 have usage in [START, END); account 600 has 0 usage.
+    let vendor = create_group(&harness, &[100, 200, 600], "local-direct-create").await;
+    let period = period_from_vendor(&vendor);
+    let period_id = period["id"].as_i64().unwrap();
+    let c100 = cycle_for_account(&harness, 100).await;
+    let c200 = cycle_for_account(&harness, 200).await;
+    let c400 = cycle_for_account(&harness, 600).await;
+
+    let overview = harness.app.service.overview(&admin()).await.unwrap();
+    let acc_100 = overview["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == 100)
+        .unwrap();
+    assert_eq!(acc_100["cycle"]["cost_source"], "vendor_bill");
+    assert_eq!(acc_100["can_settle"], true);
+    assert_eq!(acc_100["allocation_pending"], false);
+    assert!(acc_100["cycle"]["cost_fen"].as_i64().unwrap() > 0);
+    let payer_overview = harness.app.service.overview(&payer()).await.unwrap();
+    assert!(
+        payer_overview["vendor_totals"][0]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["amount_fen"].as_i64().unwrap_or(0) > 0),
+        "real-time local_consumption split is visible in overview before settlement"
+    );
+
+    // Confirm a manual_basis, then reset back to local_consumption via edit-vendor-period cost_source="manual".
+    let manual_preview = harness
+        .app
+        .service
+        .vendor_bill_preview(
+            &admin(),
+            period_id,
+            &json!({
+                "version": period["version"],
+                "end": END,
+                "allocation_mode": "proportional",
+                "manual_basis": {
+                    "source": "local_only",
+                    "rates": [
+                        {"account_id": 100, "rate": "1"},
+                        {"account_id": 200, "rate": "1"},
+                        {"account_id": 600, "rate": "1"}
+                    ],
+                    "ambiguous_usage_ids": []
+                }
+            }),
+        )
+        .await
+        .expect("preview local_only manual basis");
+    let prepared_manual = harness
+        .app
+        .service
+        .prepare_vendor_bill(
+            &admin(),
+            period_id,
+            &json!({"preview_id": manual_preview["id"]}),
+        )
+        .await
+        .unwrap();
+    harness
+        .app
+        .service
+        .mutate(
+            &admin(),
+            "confirm-manual-before-reset",
+            &format!("vendor-bill-confirm:{period_id}"),
+            &json!({"preview_id": manual_preview["id"], "version": period["version"]}),
+            Prepared {
+                vendor_bill: Some(prepared_manual),
+                ..Prepared::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let after_manual = vendor_period_row(&harness, period_id).await;
+    assert!(after_manual["manual_basis_id"].is_i64());
+
+    let r100 = cycle_row(&harness, c100).await;
+    let r200 = cycle_row(&harness, c200).await;
+    let r400 = cycle_row(&harness, c400).await;
+    mutate(
+        &harness,
+        "reset-to-local-consumption",
+        &format!("edit-vendor-period:{period_id}"),
+        &json!({
+            "version": after_manual["version"],
+            "cost": "6.00",
+            "creditor_id": 2,
+            "start": START,
+            "start_mode": "exact",
+            "cost_source": "manual",
+            "members": [
+                {"cycle_id": c100, "version": r100["version"]},
+                {"cycle_id": c200, "version": r200["version"]},
+                {"cycle_id": c400, "version": r400["version"]}
+            ]
+        }),
+    )
+    .await
+    .expect("reset group period back to local_consumption");
+    let after_reset = vendor_period_row(&harness, period_id).await;
+    assert!(after_reset["manual_basis_id"].is_null());
+    assert!(after_reset["bill_end"].is_null());
+    assert_eq!(
+        cycle_row(&harness, c100).await["cost_source"],
+        "vendor_bill"
+    );
+
+    // Settle directly on local_consumption without CSV or manual basis.
+    settle_group(
+        &harness,
+        &[c100, c200, c400],
+        json!([]),
+        "local-direct-settle",
+    )
+    .await
+    .expect("settle vendor group directly on local consumption");
+
+    let settled_period = vendor_period_row(&harness, period_id).await;
+    assert_eq!(settled_period["status"], "settled");
+    let cost_100 = cycle_row(&harness, c100).await["cost_fen"]
+        .as_i64()
+        .unwrap();
+    let cost_200 = cycle_row(&harness, c200).await["cost_fen"]
+        .as_i64()
+        .unwrap();
+    let cost_400 = cycle_row(&harness, c400).await["cost_fen"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(cost_100 + cost_200 + cost_400, 600);
+    assert!(cost_100 > 0 && cost_200 > 0);
+    assert_eq!(cost_400, 0, "zero-consumption member gets 0 fen");
+
+    let settlements = harness.rows("settlements").await;
+    let snap_100: Value = serde_json::from_str(
+        settlements.iter().find(|s| s["cycle_id"] == c100).unwrap()["snapshot"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let snap_400: Value = serde_json::from_str(
+        settlements.iter().find(|s| s["cycle_id"] == c400).unwrap()["snapshot"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        snap_100["vendor_basis"]["split"]["basis"],
+        "local_consumption"
+    );
+    assert_eq!(
+        snap_400["allocations"],
+        json!([]),
+        "zero-consumption member snapshot must not emit ¥0.00 noise rows"
+    );
+    assert!(
+        harness
+            .app
+            .service
+            .cycle_detail(&admin(), c100)
+            .await
+            .unwrap()
+            .get("vendor_basis")
+            .is_some()
+    );
+    assert!(
+        harness
+            .app
+            .service
+            .cycle_detail(&payer(), c100)
+            .await
+            .unwrap()
+            .get("vendor_basis")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn vendor_group_full_delete_auto_archives_and_void_vendor_restores_all_and_partial_delete_renews()
+ {
+    let harness = Harness::new().await;
+    let vendor = create_group(&harness, &[100, 200], "full-delete-create").await;
+    let vendor_id = vendor["id"].as_i64().unwrap();
+    let period = period_from_vendor(&vendor);
+    let period_id = period["id"].as_i64().unwrap();
+    let c100 = cycle_for_account(&harness, 100).await;
+    let c200 = cycle_for_account(&harness, 200).await;
+
+    // 1. Settle with all members marked for deletion -> unbinds profiles and auto-archives empty group.
+    let result = settle_group_with_deletes(
+        &harness,
+        &[c100, c200],
+        &[c100, c200],
+        json!([]),
+        "full-delete-settle",
+    )
+    .await
+    .expect("settle and queue deletion for entire group");
+    assert_eq!(result["deletions"].as_array().unwrap().len(), 2);
+
+    let after_settle_vendor =
+        harness.app.service.vendors(&admin()).await.unwrap()["vendors"][0].clone();
+    assert!(
+        after_settle_vendor["archived_at"].is_string(),
+        "group with 0 surviving members and no renewal auto-archives on settlement"
+    );
+    assert!(
+        after_settle_vendor["current_members"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. Void the settled group period -> cancels queued deletions, unarchives group, restores profiles & reopens cycles.
+    let settled_period = vendor_period_row(&harness, period_id).await;
+    mutate(
+        &harness,
+        "void-archived-group",
+        &format!("void-vendor:{period_id}"),
+        &json!({"version": settled_period["version"]}),
+    )
+    .await
+    .expect("void-vendor cancels queued deletions and unarchives group");
+
+    let deletions = {
+        let mut db = harness.app.service.store.read().await.unwrap();
+        let rows = store::all(&mut db, "SELECT * FROM account_deletions ORDER BY id", &[])
+            .await
+            .unwrap();
+        db.commit().await.unwrap();
+        rows
+    };
+    assert_eq!(deletions.len(), 2);
+    assert!(deletions.iter().all(|row| row["status"] == "cancelled"));
+
+    let restored_vendor =
+        harness.app.service.vendors(&admin()).await.unwrap()["vendors"][0].clone();
+    assert!(
+        restored_vendor["archived_at"].is_null(),
+        "void-vendor clears archived_at when live members are restored"
+    );
+    assert_eq!(
+        restored_vendor["current_members"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        vendor_period_row(&harness, period_id).await["status"],
+        "open"
+    );
+    assert_eq!(cycle_row(&harness, c100).await["status"], "open");
+    assert_eq!(cycle_row(&harness, c100).await["cost_fen"], 0);
+    assert_eq!(cycle_row(&harness, c200).await["status"], "open");
+    assert_eq!(cycle_row(&harness, c200).await["cost_fen"], 0);
+
+    // 3. Re-settle with partial member delete (200) + group renewal -> 200 queued & unbound, 100 renewed in open group!
+    let reopened_period = vendor_period_row(&harness, period_id).await;
+    let partial = settle_group_with_deletes(
+        &harness,
+        &[c100, c200],
+        &[c200],
+        json!([{
+            "period_id": period_id,
+            "version": reopened_period["version"],
+            "cost": "8.00",
+            "creditor_id": 2
+        }]),
+        "partial-delete-and-renew",
+    )
+    .await
+    .expect("partial member delete + group renewal");
+    assert_eq!(partial["deletions"].as_array().unwrap().len(), 1);
+    assert_eq!(partial["deletions"][0]["account_id"], 200);
+    assert_eq!(partial["vendor_renewals"].as_array().unwrap().len(), 1);
+
+    let renewed_vendor = harness.app.service.vendors(&admin()).await.unwrap()["vendors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == vendor_id)
+        .cloned()
+        .unwrap();
+    assert!(renewed_vendor["archived_at"].is_null());
+    assert_eq!(
+        renewed_vendor["current_members"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(renewed_vendor["current_members"][0]["account_id"], 100);
+    let next_open = renewed_vendor["periods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["status"] == "open")
+        .expect("renewed open period exists");
+    assert_eq!(next_open["cost_fen"], 800);
+    assert_eq!(next_open["members"].as_array().unwrap().len(), 1);
+    assert_eq!(next_open["members"][0]["account_id"], 100);
 }

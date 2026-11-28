@@ -1,6 +1,6 @@
 [package]
 name = "settlement"
-version = "0.13.3"
+version = "0.14.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.94"
@@ -13,7 +13,6 @@ resolver = "3"
 [dependencies]
 axum = { version = "0.8", features = ["json", "tokio", "http1"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs", "signal"] }
-tokio-util = { version = "0.7", features = ["rt"] }
 tower-http = { version = "0.7", features = ["fs"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "sqlite", "sqlite-bundled", "postgres", "time", "json"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -46,9 +45,9 @@ tempfile = "3"
 tokio = { version = "1", features = ["process"] }
 
 [profile.release]
-lto = "thin"
+lto = true
 codegen-units = 1
-strip = "debuginfo"
+strip = "symbols"
 
 [profile.dev]
 debug = "line-tables-only"

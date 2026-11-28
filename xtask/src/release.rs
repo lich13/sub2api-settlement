@@ -353,7 +353,7 @@ mod tests {
         }
         for file in [
             ".env.example",
-            "tests/fixtures/ledger/seed.sql",
+            "tests/fixtures/ledger/legacy-written.sql",
             "src/main.rs",
         ] {
             assert!(safe_path(Path::new(file)), "{file}");

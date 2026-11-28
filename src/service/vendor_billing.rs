@@ -97,13 +97,14 @@ fn vendor_allocations_compact(
     } else {
         json!([])
     };
-    let mut accounts = Vec::new();
+    let share_by_account: BTreeMap<i64, i64> = array(&account_shares)
+        .iter()
+        .map(|a| (int(a, "user_id"), int(a, "amount_fen")))
+        .collect();
+    let mut accounts = Vec::with_capacity(members.len());
     for c in members {
         let aid = int(c, "account_id");
-        let amount = array(&account_shares)
-            .iter()
-            .find(|a| int(a, "user_id") == aid)
-            .map_or(0, |a| int(a, "amount_fen"));
+        let amount = share_by_account.get(&aid).copied().unwrap_or(0);
         let own = if manual.is_some() {
             source.get(&aid).cloned().unwrap_or_default()
         } else {
@@ -113,12 +114,21 @@ fn vendor_allocations_compact(
                 .cloned()
                 .unwrap_or_default()
         };
-        let allocations = if positive {
+        let has_own = own.values().any(Decimal::positive);
+        let allocations = if positive && has_own {
             allocate(amount, &own, creditor, 60)?
         } else {
             json!([])
         };
-        accounts.push(json!({"account_id":aid,"cycle_id":c["id"],"name":c["current_name"].as_str().unwrap_or(text(c,"name")),"amount_fen":if positive{json!(amount)}else{Value::Null},"weight":weights[&aid].to_string(),"total_consumption":local.get(&aid).map_or_else(Decimal::zero,sum).to_string(),"allocations":allocations}));
+        accounts.push(json!({
+            "account_id": aid,
+            "cycle_id": c["id"],
+            "name": c["current_name"].as_str().unwrap_or(text(c, "name")),
+            "amount_fen": if positive { json!(amount) } else { Value::Null },
+            "weight": weights[&aid].to_string(),
+            "total_consumption": local.get(&aid).map_or_else(Decimal::zero, sum).to_string(),
+            "allocations": allocations,
+        }));
     }
     Ok(
         json!({"accounts":accounts,"basis":if manual.is_some(){"manual_supplement"}else if from_local{"local_consumption"}else{"matched_upstream"},"can_confirm":positive}),
@@ -126,26 +136,94 @@ fn vendor_allocations_compact(
 }
 
 impl Service {
+    pub(super) async fn manual_config(db: &mut Db, entity: &Value) -> Result<Option<Value>> {
+        if entity["manual_basis_id"].is_null() {
+            return Ok(None);
+        }
+        let row = one(
+            db,
+            "SELECT config FROM manual_bill_bases WHERE id=?",
+            &[entity["manual_basis_id"].clone()],
+        )
+        .await?;
+        Ok(Some(serde_json::from_str(text(&row, "config"))?))
+    }
+
+    pub(super) async fn save_manual_basis(
+        db: &mut Db,
+        actor: &Value,
+        period: i64,
+        result: &Value,
+    ) -> Result<Value> {
+        if result["manual_basis"].is_null() {
+            return Ok(Value::Null);
+        }
+        let compact = without(result.clone(), BILL_DETAIL_KEYS);
+        let id = store::exec(
+            db,
+            "INSERT INTO manual_bill_bases(cycle_id,vendor_period_id,config,result,created_by,created_at) VALUES(NULL,?,?,?,?,?)",
+            &[
+                json!(period),
+                json!(dumps(&result["manual_basis"])),
+                json!(dumps(&compact)),
+                actor["id"].clone(),
+                json!(time::now()),
+            ],
+        )
+        .await?
+        .last_insert_rowid();
+        audit(
+            db,
+            actor,
+            "confirm_manual_basis",
+            json!(id),
+            &json!({
+                "cycle_id": null,
+                "vendor_period_id": period,
+                "basis": result["manual_basis"],
+                "amount": result["manual_summary"]["amount"],
+                "digest": result["digest"],
+            }),
+        )
+        .await?;
+        Ok(json!(id))
+    }
+
     pub async fn vendor_calculation(
         &self,
         db: &mut Db,
         pid: i64,
         end: &str,
-        rows: Option<Vec<BillRow>>,
-        include_records: bool,
+        rows: Option<Arc<Vec<BillRow>>>,
+        for_settlement: bool,
     ) -> Result<Value> {
-        self.vendor_calculation_basis(db, pid, end, rows, include_records, None)
+        let names = Self::names(db).await?;
+        self.vendor_calculation_basis(db, pid, end, rows, for_settlement, None, names)
             .await
     }
+
+    pub(super) async fn vendor_calculation_with_names(
+        &self,
+        db: &mut Db,
+        pid: i64,
+        end: &str,
+        for_settlement: bool,
+        names: Arc<BTreeMap<i64, String>>,
+    ) -> Result<Value> {
+        self.vendor_calculation_basis(db, pid, end, None, for_settlement, None, names)
+            .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn vendor_calculation_basis(
         &self,
         db: &mut Db,
         pid: i64,
         end: &str,
-        rows: Option<Vec<BillRow>>,
-        include_records: bool,
+        rows: Option<Arc<Vec<BillRow>>>,
+        for_settlement: bool,
         manual_override: Option<Value>,
+        names: Arc<BTreeMap<i64, String>>,
     ) -> Result<Value> {
         let period = one(db, "SELECT * FROM vendor_periods WHERE id=?", &[json!(pid)]).await?;
         let manual = if rows.is_none() {
@@ -169,7 +247,7 @@ impl Service {
             Some(rows) => Some(rows),
             None => stored
                 .as_ref()
-                .map(|b| serde_json::from_str::<Vec<BillRow>>(text(b, "rows")))
+                .map(|b| serde_json::from_str::<Vec<BillRow>>(text(b, "rows")).map(Arc::new))
                 .transpose()?,
         };
         let need_details = rows.is_some() || manual.is_some();
@@ -261,7 +339,6 @@ impl Service {
             }
         }
         usage.sort_unstable_by_key(|u| u.id);
-        let names = Self::names(db).await?;
         let end = end.to_owned();
         let permit = self
             .cpu
@@ -269,77 +346,251 @@ impl Service {
             .acquire_owned()
             .await
             .map_err(|_| Error::unavailable())?;
-        tokio::task::spawn_blocking(move||{
-            let _permit=permit;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let (resolved, matched_usages) = if let Some(config) = &manual {
-                let (r, m) = crate::manual_billing::reconcile_compact(rows.as_deref().unwrap_or(&[]),&usage,&details,text(&period,"start"),&end,"proportional",config,&members.iter().map(|c|int(c,"account_id")).collect::<Vec<_>>())?;
+                let (r, m) = crate::manual_billing::reconcile_compact(
+                    rows.as_deref().map_or(&[][..], Vec::as_slice),
+                    &usage,
+                    &details,
+                    text(&period, "start"),
+                    &end,
+                    "proportional",
+                    config,
+                    &members.iter().map(|c| int(c, "account_id")).collect::<Vec<_>>(),
+                )?;
                 (Some(r), m)
             } else if let Some(r) = rows.as_ref() {
-                let (r, m) = billing::reconcile_compact(r,&usage,&details,text(&period,"start"),&end,"proportional")?;
+                let (r, m) = billing::reconcile_compact(
+                    r,
+                    &usage,
+                    &details,
+                    text(&period, "start"),
+                    &end,
+                    "proportional",
+                )?;
                 (Some(r), m)
             } else {
                 (None, Vec::new())
             };
-            let mut split=vendor_allocations_compact(int(&period,"cost_fen"),int(&period,"creditor_id"),&members,&usage,&matched_usages,manual.as_ref().and(resolved.as_ref()))?;
-            if let Some(r)=&resolved {
+            let mut split = vendor_allocations_compact(
+                int(&period, "cost_fen"),
+                int(&period, "creditor_id"),
+                &members,
+                &usage,
+                &matched_usages,
+                manual.as_ref().and(resolved.as_ref()),
+            )?;
+            if let Some(r) = &resolved {
+                let manual_by_account: BTreeMap<i64, Value> =
+                    array(&r["manual_summary"]["accounts"])
+                        .iter()
+                        .map(|s| (int(s, "account_id"), s["amount"].clone()))
+                        .collect();
                 for account in split["accounts"]
                     .as_array_mut()
                     .ok_or_else(Error::unavailable)?
                 {
-                    if let Some(summary)=array(&r["manual_summary"]["accounts"]).iter().find(|s|s["account_id"]==account["account_id"]) {
-                        account["manual_amount"]=summary["amount"].clone();
+                    if let Some(amt) = manual_by_account.get(&int(account, "account_id")) {
+                        account["manual_amount"] = amt.clone();
                     }
                 }
             }
-            let has_bill=resolved.is_some();
-            let eligible=has_bill&&flag(&split,"can_confirm")&&(manual.is_none()||gaps.is_empty());
-            let rules=if manual.is_some(){"vendor-r5-manual-v1"}else{"vendor-r5-v1"};
-            let rules_digest=digest(&json!({"rules_version":rules,"period_id":pid,"members":members.iter().map(|c|json!([c["id"],c["account_id"]])).collect::<Vec<_>>(),"cost_fen":period["cost_fen"],"creditor_id":period["creditor_id"],"start":period["start"],"end":end,"usage_version":digest(&usage),"coverage":gaps,"bill":resolved.as_ref().map(|r|&r["digest"])}));
-            let cost_fen = int(&period,"cost_fen");
-            let exact_cost = Decimal::parse(&format!("{}.{:02}", cost_fen / 100, cost_fen % 100))?;
-            let bill_difference = resolved.as_ref().filter(|r|!r["total"].is_null()).map(|r| Decimal::parse(text(r,"total")).map(|t| exact_cost.subtract(&t))).transpose()?;
-            let difference=bill_difference.as_ref().is_some_and(|d|d.rational()!=Decimal::zero().rational())||resolved.as_ref().is_some_and(|r|int(r,"unmatched_count")>0)||!gaps.is_empty();
-            let valid=eligible&&period["bill_end"]==end&&period["bill_digest"]==rules_digest&&(!difference||flag(&period,"bill_difference_confirmed"));
-            let group=json!({"id":pid,"vendor_id":period["vendor_id"],"name":period["name"],"version":period["version"],"cost_fen":period["cost_fen"],"creditor_id":period["creditor_id"],"start":period["start"],"end":end,"bill_end":period["bill_end"],"start_confirmed":flag(&period,"start_confirmed"),"member_ids":members.iter().map(|c|c["id"].clone()).collect::<Vec<_>>(),"basis":split["basis"],"bill_import_id":period["bill_import_id"],"pending_bill":!valid,"manual_basis_id":period["manual_basis_id"]});
-            let mut own_counts = BTreeMap::<i64, usize>::new();
-            let mut own_records = BTreeMap::<i64, Vec<&UsageRow>>::new();
-            if include_records {
-                for u in &usage {
-                    own_records.entry(u.root_id).or_default().push(u);
-                }
+            let has_bill = resolved.is_some();
+            let eligible =
+                has_bill && flag(&split, "can_confirm") && (manual.is_none() || gaps.is_empty());
+            let rules = if manual.is_some() {
+                "vendor-r5-manual-v1"
             } else {
-                for u in &usage {
-                    *own_counts.entry(u.root_id).or_default() += 1;
-                }
+                "vendor-r5-v1"
+            };
+            let rules_digest = digest(&json!({
+                "rules_version": rules,
+                "period_id": pid,
+                "members": members.iter().map(|c| json!([c["id"], c["account_id"]])).collect::<Vec<_>>(),
+                "cost_fen": period["cost_fen"],
+                "creditor_id": period["creditor_id"],
+                "start": period["start"],
+                "end": end,
+                "usage_version": digest(&usage),
+                "coverage": gaps,
+                "bill": resolved.as_ref().map(|r| &r["digest"]),
+            }));
+            let cost_fen = int(&period, "cost_fen");
+            let exact_cost = Decimal::parse(&format!("{}.{:02}", cost_fen / 100, cost_fen % 100))?;
+            let bill_difference = resolved
+                .as_ref()
+                .filter(|r| !r["total"].is_null())
+                .map(|r| Decimal::parse(text(r, "total")).map(|t| exact_cost.subtract(&t)))
+                .transpose()?;
+            let difference = bill_difference
+                .as_ref()
+                .is_some_and(|d| d.rational() != Decimal::zero().rational())
+                || resolved
+                    .as_ref()
+                    .is_some_and(|r| int(r, "unmatched_count") > 0)
+                || !gaps.is_empty();
+            let start_ok = flag(&period, "start_confirmed");
+            let valid = if has_bill
+                || !period["bill_import_id"].is_null()
+                || !period["manual_basis_id"].is_null()
+            {
+                eligible
+                    && period["bill_end"] == end
+                    && period["bill_digest"] == rules_digest
+                    && (!difference || flag(&period, "bill_difference_confirmed"))
+            } else {
+                start_ok && gaps.is_empty() && flag(&split, "can_confirm")
+            };
+            let group = json!({
+                "id": pid,
+                "vendor_id": period["vendor_id"],
+                "name": period["name"],
+                "version": period["version"],
+                "cost_fen": period["cost_fen"],
+                "creditor_id": period["creditor_id"],
+                "start": period["start"],
+                "end": end,
+                "bill_end": period["bill_end"],
+                "start_confirmed": start_ok,
+                "member_ids": members.iter().map(|c| c["id"].clone()).collect::<Vec<_>>(),
+                "basis": split["basis"],
+                "bill_import_id": period["bill_import_id"],
+                "pending_bill": !valid,
+                "manual_basis_id": period["manual_basis_id"],
+            });
+            let mut own_counts = BTreeMap::<i64, usize>::new();
+            for u in &usage {
+                *own_counts.entry(u.root_id).or_default() += 1;
             }
-            let mut calculations=Vec::with_capacity(members.len());
-            for c in &members {
+            let split_accounts = array(&split["accounts"]);
+            let mut calculations = Vec::with_capacity(members.len());
+            for (idx, (c, a)) in members.iter().zip(split_accounts.iter()).enumerate() {
                 let aid = int(c, "account_id");
-                let a=array(&split["accounts"]).iter().find(|a|a["cycle_id"]==c["id"]).ok_or_else(Error::unavailable)?;
-                let record_count = if include_records {
-                    own_records.get(&aid).map_or(0, Vec::len)
+                let record_count = own_counts.get(&aid).copied().unwrap_or(0);
+                let mut cycle = c.clone();
+                cycle["cost_fen"] = if valid {
+                    a["amount_fen"].clone()
                 } else {
-                    own_counts.get(&aid).copied().unwrap_or(0)
+                    Value::Null
                 };
-                let mut cycle=c.clone();cycle["cost_fen"]=if valid{a["amount_fen"].clone()}else{Value::Null};
-                let mut allocations=if valid{a["allocations"].clone()}else{json!([])};
-                Self::apply_names(&mut allocations,&names);
-                let mut calc=merge(json!({"cycle":cycle,"end":end,"vendor_period":group,"total_consumption":a["total_consumption"],"allocations":allocations,"record_count":record_count,"digest":rules_digest,"can_settle":valid&&flag(&period,"start_confirmed"),"allocation_pending":!valid,"data_quality":if gaps.is_empty(){"complete"}else{"upstream_difference"},"coverage_warnings":gaps}),super::cycles::start_meta(c));
-                if !valid{calc["cost_warning"]=json!("请导入或重新确认本窗口的账号组账单");}
-                if let Some(r)=&resolved {
-                    // Members share one import; snapshots retain its identity and the member split.
-                    calc["bill"]=merge(without(r.clone(),&["matched","unmatched","outside","weights","local_unmatched","manual_weights","manual_basis"]),json!({"rules_version":rules,"billable_cost_fen":if valid{a["amount_fen"].clone()}else{Value::Null},"import_id":period["bill_import_id"],"file_hash":stored.as_ref().map(|b|&b["file_hash"]),"basis":split["basis"],"group_cost_fen":period["cost_fen"]}));
+                let mut allocations = if valid {
+                    a["allocations"].clone()
+                } else {
+                    json!([])
+                };
+                Self::apply_names(&mut allocations, &names);
+                let mut calc = merge(
+                    json!({
+                        "cycle": cycle,
+                        "end": end,
+                        "vendor_period": group,
+                        "total_consumption": a["total_consumption"],
+                        "allocations": allocations,
+                        "record_count": record_count,
+                        "digest": rules_digest,
+                        "can_settle": valid && start_ok,
+                        "allocation_pending": !valid,
+                        "data_quality": if gaps.is_empty() {
+                            "complete"
+                        } else if has_bill {
+                            "upstream_difference"
+                        } else {
+                            "incomplete"
+                        },
+                        "coverage_warnings": gaps,
+                    }),
+                    super::cycles::start_meta(c),
+                );
+                if !valid {
+                    calc["cost_warning"] = if has_bill
+                        || !period["bill_import_id"].is_null()
+                        || !period["manual_basis_id"].is_null()
+                    {
+                        json!("请导入或重新确认本窗口的账号组账单")
+                    } else if !start_ok {
+                        json!("请先确认账号组起点")
+                    } else if !gaps.is_empty() {
+                        gaps[0]["warning"].clone()
+                    } else {
+                        json!("当前窗口暂无正金额本地消费，请先产生消费或导入账单")
+                    };
                 }
-                if include_records{calc["records"]=serde_json::to_value(own_records.get(&aid).map_or(&[][..], Vec::as_slice))?;
-                    if members.first().is_some_and(|m|m["id"]==c["id"]){calc["vendor_basis"]=json!({"bill":resolved.as_ref().map(|r|without(r.clone(),BILL_DETAIL_KEYS)),"split":split,"versions":versions});}
+                if let Some(r) = &resolved {
+                    // Members share one import; snapshots retain its identity and the member split.
+                    calc["bill"] = merge(
+                        without(
+                            r.clone(),
+                            &[
+                                "matched",
+                                "unmatched",
+                                "outside",
+                                "weights",
+                                "local_unmatched",
+                                "manual_weights",
+                                "manual_basis",
+                            ],
+                        ),
+                        json!({
+                            "rules_version": rules,
+                            "billable_cost_fen": if valid { a["amount_fen"].clone() } else { Value::Null },
+                            "import_id": period["bill_import_id"],
+                            "file_hash": stored.as_ref().map(|b| &b["file_hash"]),
+                            "basis": split["basis"],
+                            "group_cost_fen": period["cost_fen"],
+                        }),
+                    );
+                }
+                if for_settlement && idx == 0 {
+                    calc["vendor_basis"] = json!({
+                        "bill": resolved.as_ref().map(|r| without(r.clone(), BILL_DETAIL_KEYS)),
+                        "split": split,
+                        "versions": versions,
+                    });
                 }
                 calculations.push(calc);
             }
-            for a in split["accounts"].as_array_mut().ok_or_else(Error::unavailable)?{Self::apply_names(&mut a["allocations"],&names);}
-            let bill_total_fen = resolved.as_ref().map(|r|if manual.is_some(){r["upstream_total_fen"].clone()}else{r["cost_fen"].clone()});
-            let result=merge(resolved.unwrap_or(json!({})),json!({"vendor_period":group,"version":period["version"],"digest":rules_digest,"rules_version":rules,"cost_fen":period["cost_fen"],"bill_total_fen":bill_total_fen,"billable_cost_fen":period["cost_fen"],"accounts":split["accounts"],"basis":split["basis"],"can_confirm":eligible,"difference_required":difference,"difference_amount":bill_difference.map(|d|d.to_string()),"coverage_warnings":gaps,"end":end}));
-            Ok(json!({"result":result,"versions":versions,"period":period,"calculations":calculations}))
-        }).await.map_err(|_|Error::unavailable())?
+            for a in split["accounts"]
+                .as_array_mut()
+                .ok_or_else(Error::unavailable)?
+            {
+                Self::apply_names(&mut a["allocations"], &names);
+            }
+            let bill_total_fen = resolved.as_ref().map(|r| {
+                if manual.is_some() {
+                    r["upstream_total_fen"].clone()
+                } else {
+                    r["cost_fen"].clone()
+                }
+            });
+            let result = merge(
+                resolved.unwrap_or(json!({})),
+                json!({
+                    "vendor_period": group,
+                    "version": period["version"],
+                    "digest": rules_digest,
+                    "rules_version": rules,
+                    "cost_fen": period["cost_fen"],
+                    "bill_total_fen": bill_total_fen,
+                    "billable_cost_fen": period["cost_fen"],
+                    "accounts": split["accounts"],
+                    "basis": split["basis"],
+                    "can_confirm": eligible,
+                    "difference_required": difference,
+                    "difference_amount": bill_difference.map(|d| d.to_string()),
+                    "coverage_warnings": gaps,
+                    "end": end,
+                }),
+            );
+            Ok(json!({
+                "result": result,
+                "versions": versions,
+                "period": period,
+                "calculations": calculations,
+            }))
+        })
+        .await
+        .map_err(|_| Error::unavailable())?
     }
     async fn verify_vendor_prepared(db: &mut Db, p: &Value) -> Result<()> {
         let current = one(
@@ -389,7 +640,7 @@ impl Service {
         drop(db);
         self.sync_selection(&ids, &end, None).await?;
         let mut db = self.store.read().await?;
-        Self::fresh(&mut db).await?;
+        self.fresh(&mut db).await?;
         let period = one(
             &mut db,
             "SELECT * FROM vendor_periods WHERE id=?",
@@ -445,14 +696,27 @@ impl Service {
             .map_err(|_| Error::unavailable())??;
             (rows, filename, hash)
         };
-        let row_values = serde_json::to_value(&rows)?;
+        let rows = Arc::new(rows);
+        let names = Self::names(&mut db).await?;
         let mut prepared = self
-            .vendor_calculation_basis(&mut db, pid, &end, Some(rows), false, manual)
+            .vendor_calculation_basis(&mut db, pid, &end, Some(rows.clone()), false, manual, names)
             .await?;
-        prepared["rows"] = row_values;
         prepared["result"]["file_name"] = file_name;
         prepared["result"]["file_hash"] = file_hash;
         db.commit().await?;
+        #[derive(serde::Serialize)]
+        struct VendorPreviewPayload<'a> {
+            period: &'a Value,
+            result: &'a Value,
+            rows: &'a [BillRow],
+            versions: &'a Value,
+        }
+        let payload = dumps(&VendorPreviewPayload {
+            period: &prepared["period"],
+            result: &prepared["result"],
+            rows: &rows,
+            versions: &prepared["versions"],
+        });
         let id = uuid::Uuid::new_v4().simple().to_string();
         let expires = time::after(600);
         let mut write = self.store.write().await?;
@@ -476,7 +740,7 @@ impl Service {
                 json!(id),
                 actor["id"].clone(),
                 json!(pid),
-                json!(dumps(&prepared)),
+                Value::String(payload),
                 json!(expires),
             ],
         )
@@ -504,7 +768,7 @@ impl Service {
         if text(&p, "expires_at") <= time::now().as_str() {
             return Err(Error::conflict("账单预览已过期"));
         }
-        let p: Value = serde_json::from_str(text(&p, "payload"))?;
+        let mut p: Value = serde_json::from_str(text(&p, "payload"))?;
         let ids = array(&p["versions"])
             .iter()
             .map(|v| v["cycle_id"].clone())
@@ -513,15 +777,17 @@ impl Service {
         drop(db);
         self.sync_selection(&ids, &end, None).await?;
         let mut db = self.store.read().await?;
-        Self::fresh(&mut db).await?;
+        self.fresh(&mut db).await?;
         Self::verify_vendor_prepared(&mut db, &p).await?;
+        let names = Self::names(&mut db).await?;
         self.vendor_calculation_basis(
             &mut db,
             pid,
             &end,
-            Some(serde_json::from_value(p["rows"].clone())?),
+            Some(Arc::new(serde_json::from_value(p["rows"].take())?)),
             false,
             p["result"].get("manual_basis").cloned(),
+            names,
         )
         .await
     }
@@ -534,7 +800,7 @@ impl Service {
         prepared: Option<Value>,
     ) -> Result<Value> {
         admin(actor)?;
-        Self::fresh(db).await?;
+        self.fresh(db).await?;
         let saved = one(
             db,
             "SELECT * FROM vendor_bill_previews WHERE id=? AND actor_id=? AND vendor_period_id=?",

@@ -17,8 +17,7 @@ use serde_json::{Value, json};
 use settlement::{billing, config::Config, http::App};
 use sqlx::Row;
 use tempfile::TempDir;
-use tokio::{net::TcpListener, task::JoinHandle};
-use tokio_util::sync::CancellationToken;
+use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 
 const CSV_HEADER: &str = "Time,Billed Cost,Model,Input Tokens,Output Tokens,Cache Read Tokens,Cache Creation Tokens,Padding\n";
 const CSV_ROW_PREFIX: &str = "2025-01-15T00:00:00.000000+00:00,1.00,fixture-model,10,20,0,0,\"";
@@ -90,15 +89,16 @@ async fn serve(
     router: Router,
 ) -> (
     SocketAddr,
-    CancellationToken,
+    watch::Sender<bool>,
     JoinHandle<std::io::Result<()>>,
 ) {
     let address = listener.local_addr().unwrap();
-    let stop = CancellationToken::new();
-    let signal = stop.clone();
+    let (stop, mut signal) = watch::channel(false);
     let task = tokio::spawn(async move {
         axum::serve(listener, router)
-            .with_graceful_shutdown(signal.cancelled_owned())
+            .with_graceful_shutdown(async move {
+                let _ = signal.wait_for(|v| *v).await;
+            })
             .await
     });
     (address, stop, task)
@@ -230,8 +230,8 @@ async fn read_only_instance_rejects_mutations_and_skips_external_deletion() {
     app.pending_deletions().await.unwrap();
     assert_eq!(delete_calls.load(Ordering::SeqCst), 0);
 
-    stop_api.cancel();
-    stop_upstream.cancel();
+    let _ = stop_api.send(true);
+    let _ = stop_upstream.send(true);
     api_task.await.unwrap().unwrap();
     upstream_task.await.unwrap().unwrap();
     app.service.source.close().await;

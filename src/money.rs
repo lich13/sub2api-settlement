@@ -405,50 +405,140 @@ pub fn largest_remainder(
     }
     Ok(amounts)
 }
+fn integer_largest_remainder(
+    numerators: &[(i64, BigInt)],
+    denom: &BigInt,
+    target: i64,
+) -> Result<BTreeMap<i64, i64>> {
+    let mut amounts = BTreeMap::new();
+    let mut ranked = Vec::with_capacity(numerators.len());
+    let mut floor_sum = 0_i64;
+    for (uid, num) in numerators {
+        let (floor, rem) = num.div_mod_floor(denom);
+        let amount = floor
+            .to_i64()
+            .ok_or_else(|| Error::invalid("金额超出范围"))?;
+        floor_sum = floor_sum
+            .checked_add(amount)
+            .ok_or_else(|| Error::invalid("金额超出范围"))?;
+        ranked.push((*uid, rem));
+        amounts.insert(*uid, amount);
+    }
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let remainder = target - floor_sum;
+    for (uid, _) in ranked.iter().take(remainder.max(0) as usize) {
+        *amounts
+            .get_mut(uid)
+            .expect("ranked users come from the same allocation map") += 1;
+    }
+    Ok(amounts)
+}
 pub fn allocate(
     cost: i64,
     weights: &BTreeMap<i64, Decimal>,
     creditor: i64,
     precision: u32,
 ) -> Result<Value> {
-    let exact: BTreeMap<_, _> = weights
+    let positive: Vec<(i64, &Decimal)> = weights
         .iter()
         .filter(|(_, v)| v.positive())
-        .map(|(u, v)| (*u, v.rational()))
+        .map(|(u, v)| (*u, v))
         .collect();
-    let total: BigRational = exact.values().cloned().sum();
-    if total.is_zero() {
+    if positive.is_empty() {
         return Ok(
             json!([{"user_id":creditor,"consumption":"0","amount_fen":cost,"share":"0","self_covered":true}]),
         );
     }
-    let portions: BTreeMap<_, _> = exact
+    let max_scale = positive.iter().map(|(_, v)| v.scale).max().unwrap_or(0);
+    let mut scaled = Vec::with_capacity(positive.len());
+    let mut total_scaled = BigInt::zero();
+    for (uid, v) in &positive {
+        let w = if v.scale == max_scale {
+            v.coefficient.clone()
+        } else {
+            &v.coefficient * pow_cow(max_scale - v.scale).as_ref()
+        };
+        total_scaled += &w;
+        scaled.push((*uid, w));
+    }
+    let cost_big = BigInt::from(cost);
+    let numerators: Vec<(i64, BigInt)> = scaled
         .iter()
-        .map(|(u, v)| (*u, v * BigInt::from(cost) / &total))
+        .map(|(uid, w)| (*uid, w * &cost_big))
         .collect();
-    let amounts = largest_remainder(&portions, cost)?;
-    let total_decimal = from_ratio(&total, precision);
-    Ok(Value::Array(exact.iter().map(|(uid,v)|{
-        let first=from_ratio(v,precision);let share=from_ratio(&(first.rational()/total_decimal.rational()),precision);
-        json!({"user_id":uid,"consumption":weights[uid].to_string(),"amount_fen":amounts[uid],"share":share.to_string(),"self_covered":*uid==creditor})
-    }).collect()))
+    let amounts = integer_largest_remainder(&numerators, &total_scaled, cost)?;
+    let total_ratio = Decimal {
+        coefficient: total_scaled,
+        scale: max_scale,
+        negative_zero: false,
+    }
+    .rational();
+    let total_decimal_rat = from_ratio(&total_ratio, precision).rational();
+    Ok(Value::Array(
+        positive
+            .into_iter()
+            .map(|(uid, v)| {
+                let first = from_ratio(&v.rational(), precision);
+                let share = from_ratio(&(first.rational() / &total_decimal_rat), precision);
+                json!({"user_id":uid,"consumption":v.to_string(),"amount_fen":amounts[&uid],"share":share.to_string(),"self_covered":uid==creditor})
+            })
+            .collect(),
+    ))
 }
 pub fn allocate_matched(weights: &BTreeMap<i64, Decimal>, creditor: i64) -> Result<Value> {
-    let exact: BTreeMap<_, _> = weights
+    let positive: Vec<(i64, &Decimal)> = weights
         .iter()
         .filter(|(_, v)| v.positive())
-        .map(|(u, v)| (*u, v.rational()))
+        .map(|(u, v)| (*u, v))
         .collect();
-    let total: BigRational = exact.values().cloned().sum();
-    if total.is_zero() {
+    if positive.is_empty() {
         return Ok(json!([]));
     }
-    let portions: BTreeMap<_, _> = exact
-        .iter()
-        .map(|(uid, v)| (*uid, v * BigInt::from(100)))
-        .collect();
-    let amounts = largest_remainder(&portions, round_cents(&total)?)?;
-    Ok(Value::Array(exact.iter().map(|(uid,v)|json!({"user_id":uid,"consumption":weights[uid].to_string(),"amount_fen":amounts[uid],"share":from_ratio(&(v/&total),28).to_string(),"self_covered":*uid==creditor})).collect()))
+    let max_scale = positive.iter().map(|(_, v)| v.scale).max().unwrap_or(0);
+    let mut scaled = Vec::with_capacity(positive.len());
+    let mut total_scaled = BigInt::zero();
+    for (uid, v) in &positive {
+        let w = if v.scale == max_scale {
+            v.coefficient.clone()
+        } else {
+            &v.coefficient * pow_cow(max_scale - v.scale).as_ref()
+        };
+        total_scaled += &w;
+        scaled.push((*uid, w));
+    }
+    let total_ratio = Decimal {
+        coefficient: total_scaled.clone(),
+        scale: max_scale,
+        negative_zero: false,
+    }
+    .rational();
+    let target = round_cents(&total_ratio)?;
+    let (numerators, denom): (Vec<(i64, BigInt)>, BigInt) = if max_scale >= 0 {
+        (
+            scaled.iter().map(|(uid, w)| (*uid, w * 100u8)).collect(),
+            pow_cow(max_scale).into_owned(),
+        )
+    } else {
+        let factor = pow_cow(-max_scale);
+        (
+            scaled
+                .iter()
+                .map(|(uid, w)| (*uid, w * 100u8 * factor.as_ref()))
+                .collect(),
+            BigInt::one(),
+        )
+    };
+    let amounts = integer_largest_remainder(&numerators, &denom, target)?;
+    Ok(Value::Array(
+        positive
+            .into_iter()
+            .zip(scaled)
+            .map(|((uid, v), (_, w))| {
+                let share = from_ratio(&BigRational::new(w, total_scaled.clone()), 28);
+                json!({"user_id":uid,"consumption":v.to_string(),"amount_fen":amounts[&uid],"share":share.to_string(),"self_covered":uid==creditor})
+            })
+            .collect(),
+    ))
 }
 
 #[cfg(test)]

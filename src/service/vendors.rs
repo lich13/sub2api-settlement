@@ -19,10 +19,11 @@ impl Service {
                 continue;
             };
             let mut p = one(db, "SELECT * FROM vendor_periods WHERE id=?", &[json!(pid)]).await?;
+            let has_bill = !p["bill_import_id"].is_null() || !p["manual_basis_id"].is_null();
             if p["status"] != "open"
                 || p["version"] != snap["vendor_period"]["version"]
-                || p["bill_digest"] != snap["digest"]
-                || p["bill_end"] != snap["end"]
+                || (has_bill
+                    && (p["bill_digest"] != snap["digest"] || p["bill_end"] != snap["end"]))
             {
                 return Err(Error::conflict("账号组结算依据已变化，请重新预览"));
             }
@@ -48,9 +49,14 @@ impl Service {
         periods: &[Value],
         data: &Value,
     ) -> Result<Vec<Value>> {
+        let delete_ids: BTreeSet<i64> = array(&data["delete_cycle_ids"])
+            .iter()
+            .filter_map(Value::as_i64)
+            .collect();
         let mut next = Vec::new();
         for p in periods {
             let pid = int(p, "id");
+            let vid = int(p, "vendor_id");
             exec(
                 db,
                 "UPDATE vendor_periods SET status='settled',end=?,version=version+1 WHERE id=?",
@@ -58,25 +64,91 @@ impl Service {
             )
             .await?;
             let members = Self::vendor_members(db, pid).await?;
-            // Keep current profile membership after closing a period.
+            for m in &members {
+                if delete_ids.contains(&int(m, "id")) || flag(m, "account_deleted") {
+                    exec(
+                        db,
+                        "DELETE FROM profiles WHERE vendor_id=? AND account_id=?",
+                        &[json!(vid), m["account_id"].clone()],
+                    )
+                    .await?;
+                }
+            }
             exec(
                 db,
-                "UPDATE vendors SET version=version+1 WHERE id=?",
-                &[p["vendor_id"].clone()],
+                "DELETE FROM profiles WHERE vendor_id=? AND account_id IN (SELECT id FROM accounts WHERE deleted=1)",
+                &[json!(vid)],
             )
             .await?;
             if let Some(r) = array(&data["vendor_renewals"])
                 .iter()
                 .find(|r| r["period_id"] == p["id"])
             {
+                exec(
+                    db,
+                    "UPDATE vendors SET version=version+1 WHERE id=?",
+                    &[json!(vid)],
+                )
+                .await?;
                 let mut closed = p.clone();
                 closed["end"] = p["settlement_end"].clone();
                 let renewed = self
                     .renew_vendor_period(db, actor, &closed, r, &data["delete_cycle_ids"])
                     .await?;
                 next.push(json!({"previous_period_id":pid,"id":renewed["id"]}));
+            } else {
+                let surviving = optional(
+                    db,
+                    "SELECT 1 FROM profiles p JOIN accounts a ON a.id=p.account_id WHERE p.vendor_id=? AND a.deleted=0 LIMIT 1",
+                    &[json!(vid)],
+                )
+                .await?
+                .is_some();
+                let other_open = optional(
+                    db,
+                    "SELECT 1 FROM vendor_periods WHERE vendor_id=? AND status='open' LIMIT 1",
+                    &[json!(vid)],
+                )
+                .await?
+                .is_some();
+                if !surviving && !other_open {
+                    let released = Self::current_vendor_members(db, vid).await?;
+                    exec(
+                        db,
+                        "UPDATE vendors SET archived_at=COALESCE(archived_at,?),version=version+1 WHERE id=?",
+                        &[json!(time::now()), json!(vid)],
+                    )
+                    .await?;
+                    exec(db, "DELETE FROM profiles WHERE vendor_id=?", &[json!(vid)]).await?;
+                    audit(
+                        db,
+                        actor,
+                        "archive_vendor",
+                        json!(vid),
+                        &json!({"auto":true,"period_id":pid,"released_members":released}),
+                    )
+                    .await?;
+                } else {
+                    exec(
+                        db,
+                        "UPDATE vendors SET version=version+1 WHERE id=?",
+                        &[json!(vid)],
+                    )
+                    .await?;
+                }
             }
-            audit(db,actor,"settle_vendor",json!(pid),&json!({"cost_fen":p["cost_fen"],"end":p["settlement_end"],"members":members.iter().map(|c|c["id"].clone()).collect::<Vec<_>>()})).await?;
+            audit(
+                db,
+                actor,
+                "settle_vendor",
+                json!(pid),
+                &json!({
+                    "cost_fen": p["cost_fen"],
+                    "end": p["settlement_end"],
+                    "members": members.iter().map(|c| c["id"].clone()).collect::<Vec<_>>(),
+                }),
+            )
+            .await?;
         }
         Ok(next)
     }
@@ -92,12 +164,94 @@ impl Service {
         if p["status"] != "settled" || p["version"] != data["version"] {
             return Err(Error::conflict("账号组结算已变化，请刷新"));
         }
+        let vid = int(&p, "vendor_id");
+        let has_other_open = optional(
+            db,
+            "SELECT 1 FROM vendor_periods WHERE vendor_id=? AND status='open' AND id!=? LIMIT 1",
+            &[json!(vid), json!(pid)],
+        )
+        .await?
+        .is_some();
+        let has_newer = optional(
+            db,
+            "SELECT 1 FROM vendor_periods WHERE vendor_id=? AND id>? LIMIT 1",
+            &[json!(vid), json!(pid)],
+        )
+        .await?
+        .is_some();
         let members = Self::vendor_members(db, pid).await?;
         for c in &members {
             self.void_one(db, actor, int(c, "settlement_id")).await?;
         }
-        exec(db,"UPDATE vendor_periods SET status='open',version=version+1,bill_digest=NULL,bill_difference_confirmed=0 WHERE id=?",&[json!(pid)]).await?;
-        audit(db,actor,"void_vendor",json!(pid),&json!({"end":p["end"],"members":members.iter().map(|c|c["id"].clone()).collect::<Vec<_>>()})).await?;
+        exec(
+            db,
+            "UPDATE vendor_periods SET status='open',version=version+1,bill_digest=NULL,bill_difference_confirmed=0 WHERE id=?",
+            &[json!(pid)],
+        )
+        .await?;
+        if p["bill_import_id"].is_null() && p["manual_basis_id"].is_null() {
+            exec(
+                db,
+                "UPDATE cycles SET cost_fen=0,bill_end=NULL WHERE vendor_period_id=?",
+                &[json!(pid)],
+            )
+            .await?;
+        }
+        if !has_other_open && !has_newer {
+            exec(
+                db,
+                "UPDATE vendors SET archived_at=NULL,version=version+1 WHERE id=?",
+                &[json!(vid)],
+            )
+            .await?;
+            for c in &members {
+                let aid = int(c, "account_id");
+                if flag(c, "account_deleted") {
+                    continue;
+                }
+                let has_profile = optional(
+                    db,
+                    "SELECT 1 FROM profiles WHERE account_id=?",
+                    &[json!(aid)],
+                )
+                .await?
+                .is_some();
+                let has_other_cycle = optional(
+                    db,
+                    "SELECT 1 FROM cycles WHERE account_id=? AND status='open' AND id!=?",
+                    &[json!(aid), c["id"].clone()],
+                )
+                .await?
+                .is_some();
+                let deleting = optional(
+                    db,
+                    "SELECT 1 FROM account_deletions WHERE account_id=? AND status IN ('queued','running','verify')",
+                    &[json!(aid)],
+                )
+                .await?
+                .is_some();
+                if !has_profile && !has_other_cycle && !deleting {
+                    let member_name = c["current_name"].as_str().unwrap_or(text(c, "name"));
+                    exec(
+                        db,
+                        "INSERT INTO profiles(account_id,name,kind,vendor_id) VALUES(?,?,'paid',?)",
+                        &[json!(aid), json!(member_name), json!(vid)],
+                    )
+                    .await?;
+                }
+            }
+        }
+        audit(
+            db,
+            actor,
+            "void_vendor",
+            json!(pid),
+            &json!({
+                "end": p["end"],
+                "members": members.iter().map(|c| c["id"].clone()).collect::<Vec<_>>(),
+            }),
+        )
+        .await?;
         Ok(json!({"ok":true}))
     }
     pub async fn vendor_members(db: &mut Db, period: i64) -> Result<Vec<Value>> {
@@ -177,7 +331,7 @@ impl Service {
             let mut current_by_vendor = BTreeMap::<i64, Vec<Value>>::new();
             for mut m in all(
                 &mut db,
-                "SELECT p.vendor_id,a.id AS account_id,a.name,a.deleted AS account_deleted,p.version AS profile_version, EXISTS(SELECT 1 FROM account_deletions d JOIN cycles c ON c.settlement_id=d.settlement_id WHERE d.account_id=p.account_id AND c.vendor_id=p.vendor_id) AS renewal_excluded FROM profiles p JOIN accounts a ON a.id=p.account_id WHERE p.vendor_id IS NOT NULL ORDER BY a.id",
+                "SELECT p.vendor_id,a.id AS account_id,a.name,a.deleted AS account_deleted,p.version AS profile_version, EXISTS(SELECT 1 FROM account_deletions d JOIN cycles c ON c.settlement_id=d.settlement_id WHERE d.account_id=p.account_id AND d.status!='cancelled' AND c.vendor_id=p.vendor_id) AS renewal_excluded FROM profiles p JOIN accounts a ON a.id=p.account_id WHERE p.vendor_id IS NOT NULL ORDER BY a.id",
                 &[],
             )
             .await?
@@ -250,9 +404,6 @@ impl Service {
         )
         .await?;
         let released = Self::current_vendor_members(db, id).await?;
-        for a in &released {
-            Self::assert_not_deleting(db, int(a, "account_id")).await?;
-        }
         exec(db, "DELETE FROM profiles WHERE vendor_id=?", &[json!(id)]).await?;
         audit(
             db,
@@ -340,6 +491,14 @@ impl Service {
             int(&start, "start_confirmed")
         };
         exec(db,"UPDATE vendor_periods SET cost_fen=?,creditor_id=?,start=?,start_mode=?,start_upper=?,start_confirmed=? WHERE id=?",&[json!(cost),data["creditor_id"].clone(),start["start"].clone(),start["start_mode"].clone(),start["start_upper"].clone(),json!(confirmed),json!(id)]).await?;
+        if data.get("cost_source").is_some_and(|v| v == "manual") {
+            exec(
+                db,
+                "UPDATE vendor_periods SET bill_import_id=NULL,manual_basis_id=NULL WHERE id=?",
+                &[json!(id)],
+            )
+            .await?;
+        }
         Self::invalidate_vendor(db, id).await?;
         for c in &members {
             // The group bill determines each member's amount; no independent cost is retained.

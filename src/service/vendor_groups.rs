@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 impl Service {
     // Current membership lives in profiles. Period membership is immutable after settlement.
     pub async fn current_vendor_members(db: &mut Db, vendor: i64) -> Result<Vec<Value>> {
-        all(db, "SELECT a.id AS account_id,a.name,a.deleted AS account_deleted,p.version AS profile_version, EXISTS(SELECT 1 FROM account_deletions d JOIN cycles c ON c.settlement_id=d.settlement_id WHERE d.account_id=p.account_id AND c.vendor_id=p.vendor_id) AS renewal_excluded FROM profiles p JOIN accounts a ON a.id=p.account_id WHERE p.vendor_id=? ORDER BY a.id", &[json!(vendor)]).await
+        all(db, "SELECT a.id AS account_id,a.name,a.deleted AS account_deleted,p.version AS profile_version, EXISTS(SELECT 1 FROM account_deletions d JOIN cycles c ON c.settlement_id=d.settlement_id WHERE d.account_id=p.account_id AND d.status!='cancelled' AND c.vendor_id=p.vendor_id) AS renewal_excluded FROM profiles p JOIN accounts a ON a.id=p.account_id WHERE p.vendor_id=? ORDER BY a.id", &[json!(vendor)]).await
     }
 
     pub async fn assert_independent_account(db: &mut Db, account: i64) -> Result<()> {
@@ -216,8 +216,7 @@ impl Service {
             if flag(&a, "account_deleted") || excluded.contains(&int(&a, "account_id")) {
                 continue;
             }
-            // A cancelled/failed deletion still represents an explicit no-renewal decision.
-            if optional(db,"SELECT id FROM account_deletions WHERE account_id=? AND settlement_id IN (SELECT settlement_id FROM cycles WHERE vendor_id=?)",&[a["account_id"].clone(),p["vendor_id"].clone()]).await?.is_some(){continue;}
+            if optional(db,"SELECT id FROM account_deletions WHERE account_id=? AND status!='cancelled' AND settlement_id IN (SELECT settlement_id FROM cycles WHERE vendor_id=?)",&[a["account_id"].clone(),p["vendor_id"].clone()]).await?.is_some(){continue;}
             Self::assert_not_deleting(db, int(&a, "account_id")).await?;
             eligible.push(a);
         }

@@ -363,7 +363,7 @@ impl Service {
         let mut source_id = Value::Null;
         if method == "first_usage_after" {
             let first=optional(db,"SELECT id,created_at FROM usage WHERE root_id=? AND created_at>=? AND created_at<? ORDER BY created_at,id LIMIT 1",&[c["account_id"].clone(),json!(anchor),c["end"].as_str().map(|s|json!(s)).unwrap_or_else(||json!(time::now()))]).await?.ok_or_else(||Error::invalid("充值时间后尚无已采集请求，请保留待确认状态"))?;
-            if data["source_usage_id"] != first["id"] {
+            if !data["source_usage_id"].is_null() && data["source_usage_id"] != first["id"] {
                 return Err(Error::conflict("首请求已变化，请重新查询后确认"));
             }
             start = text(&first, "created_at").to_owned();
@@ -434,8 +434,8 @@ impl Service {
     pub async fn start_candidate(&self, actor: &Value, cid: i64, after: &str) -> Result<Value> {
         admin(actor)?;
         let after = time::instant(after)?;
-        let mut db = self.store.read().await?;
-        Self::fresh(&mut db).await?;
+        let mut db = self.store.conn().await?;
+        self.fresh(&mut db).await?;
         let c = one(&mut db, "SELECT * FROM cycles WHERE id=?", &[json!(cid)]).await?;
         let u=optional(&mut db,"SELECT id,created_at FROM usage WHERE root_id=? AND created_at>=? AND created_at<? ORDER BY created_at,id LIMIT 1",&[c["account_id"].clone(),json!(after),json!(c["end"].as_str().unwrap_or(&time::now()))]).await?;
         Ok(json!({"version":c["version"],"anchor":after,"usage":u}))

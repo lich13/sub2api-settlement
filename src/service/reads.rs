@@ -61,12 +61,10 @@ impl Service {
         )
     }
     pub async fn overview(&self, actor: &Value) -> Result<Value> {
-        let (state, accounts) = self.inventory.active_snapshot().await;
+        let (state, mut accounts) = self.inventory.active_snapshot().await;
         let mut db = self.store.read().await?;
-        let mut rows = Vec::with_capacity(accounts.len());
         let mut vendor_cache = BTreeMap::<i64, Value>::new();
-        let mut sync_error = store::meta(&mut db, "sync_error").await?;
-        let last = store::meta(&mut db, "last_sync").await?;
+        let (last, mut sync_error) = self.sync_health(&mut db).await?;
         if (last.is_null()
             || time::parse(&time::now())? - time::parse(last.as_str().unwrap_or(""))?
                 > time::Duration::minutes(3))
@@ -96,6 +94,34 @@ impl Service {
         {
             latest_cycles.entry(int(&c, "account_id")).or_insert(c);
         }
+        let active_set: std::collections::BTreeSet<i64> =
+            accounts.iter().map(|a| int(a, "id")).collect();
+        let deleted_open_ids: Vec<i64> = latest_cycles
+            .keys()
+            .copied()
+            .filter(|aid| !active_set.contains(aid))
+            .collect();
+        if !deleted_open_ids.is_empty() {
+            let snapshot_rows = self.inventory.state.read().await.rows.clone();
+            let db_deleted = all(
+                &mut db,
+                "SELECT * FROM accounts WHERE id IN (SELECT value FROM json_each(?)) AND root_id=id ORDER BY id",
+                &[Value::String(dumps(&deleted_open_ids))],
+            )
+            .await?
+            .into_iter()
+            .map(|a| (int(&a, "id"), a))
+            .collect::<BTreeMap<_, _>>();
+            for aid in deleted_open_ids {
+                if let Some(a) = snapshot_rows.get(&aid).or_else(|| db_deleted.get(&aid)) {
+                    let mut row = a.clone();
+                    row["deleted"] = json!(true);
+                    accounts.push(row);
+                }
+            }
+            accounts.sort_by_key(|a| int(a, "id"));
+        }
+        let mut rows = Vec::with_capacity(accounts.len());
         let missing_ids: Vec<i64> = accounts
             .iter()
             .map(|a| int(a, "id"))
@@ -176,8 +202,14 @@ impl Service {
                             vendor_cache.entry(pid)
                         {
                             entry.insert(
-                                self.vendor_calculation(&mut db, pid, end, None, false)
-                                    .await?,
+                                self.vendor_calculation_with_names(
+                                    &mut db,
+                                    pid,
+                                    end,
+                                    false,
+                                    names.clone(),
+                                )
+                                .await?,
                             );
                         }
                         array(&vendor_cache[&pid]["calculations"])
@@ -243,7 +275,7 @@ impl Service {
             if let std::collections::btree_map::Entry::Vacant(entry) = vendor_cache.entry(pid) {
                 let end = p["bill_end"].as_str().or(p["end"].as_str()).unwrap_or(&now);
                 entry.insert(
-                    self.vendor_calculation(&mut db, pid, end, None, false)
+                    self.vendor_calculation_with_names(&mut db, pid, end, false, names.clone())
                         .await?,
                 );
             }
@@ -272,11 +304,35 @@ impl Service {
                 .map(|s| int(s, "amount_fen"))
                 .sum::<i64>();
         }
+        let unread_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM notifications WHERE user_id=? AND read=0")
+                .bind(int(actor, "id"))
+                .fetch_one(&mut *db)
+                .await?;
         let row_error = rows
             .iter()
             .find_map(|r| r.get("data_error").filter(|v| !v.is_null()))
             .cloned();
-        let mut response = json!({"accounts":rows,"account_revision":state["revision"],"account_sync_error":state["error"],"estimated_fen":if !sync_error.is_null()||row_error.is_some()||vendor_pending||rows.iter().any(|r|flag(r,"allocation_pending")){None}else{Some(estimated)},"pending_fen":balances.iter().filter(|b|b["payer_id"]==actor["id"]).map(|b|int(b,"amount_fen")).sum::<i64>(),"receivable_fen":balances.iter().filter(|b|b["creditor_id"]==actor["id"]).map(|b|int(b,"amount_fen")).sum::<i64>(),"last_sync":last,"sync_error":if sync_error.is_null(){row_error.unwrap_or(Value::Null)}else{sync_error},"coverage_from":coverage_from});
+        let mut response = json!({
+            "accounts": rows,
+            "account_revision": state["revision"],
+            "account_sync_error": state["error"],
+            "estimated_fen": if !sync_error.is_null()
+                || row_error.is_some()
+                || vendor_pending
+                || rows.iter().any(|r| flag(r, "allocation_pending"))
+            {
+                None
+            } else {
+                Some(estimated)
+            },
+            "pending_fen": balances.iter().filter(|b| b["payer_id"] == actor["id"]).map(|b| int(b, "amount_fen")).sum::<i64>(),
+            "receivable_fen": balances.iter().filter(|b| b["creditor_id"] == actor["id"]).map(|b| int(b, "amount_fen")).sum::<i64>(),
+            "unread_count": unread_count,
+            "last_sync": last,
+            "sync_error": if sync_error.is_null() { row_error.unwrap_or(Value::Null) } else { sync_error },
+            "coverage_from": coverage_from,
+        });
         if !vendor_totals.is_empty() {
             response["vendor_totals"] = json!(vendor_totals);
         }
@@ -301,7 +357,7 @@ impl Service {
             )
             .await?
         };
-        let mut names: Option<BTreeMap<i64, String>> = None;
+        let mut names: Option<Arc<BTreeMap<i64, String>>> = None;
         let mut items = Vec::new();
         for mut e in rows {
             let snap = e
@@ -347,7 +403,7 @@ impl Service {
             "receivable" => ("o.creditor_id=?", vec![actor["id"].clone()]),
             _ => ("o.payer_id=?", vec![actor["id"].clone()]),
         };
-        let mut db = self.store.read().await?;
+        let mut db = self.store.conn().await?;
         let sql = format!(
             "SELECT o.*,c.start,c.end,e.incurred_on,s.drift,CASE WHEN o.expense_id IS NULL THEN 'account_cycle' ELSE 'fixed_expense' END AS source_type FROM orders o LEFT JOIN cycles c ON c.id=o.cycle_id LEFT JOIN expenses e ON e.id=o.expense_id JOIN settlements s ON s.id=o.settlement_id WHERE {where_} ORDER BY o.id DESC"
         );
@@ -433,23 +489,37 @@ impl Service {
     pub async fn history(&self, actor: &Value) -> Result<Value> {
         admin(actor)?;
         let state = self.inventory.refresh(false).await;
-        let active: std::collections::BTreeSet<i64> = array(&state["active_ids"])
-            .iter()
-            .filter_map(Value::as_i64)
-            .collect();
         let mut db = self.store.read().await?;
         let names = Self::names(&mut db).await?;
         let mut cycles = Vec::new();
         let mut vendor_cache = BTreeMap::new();
         let now = time::now();
-        for mut c in all(&mut db,"SELECT c.*,s.drift FROM cycles c JOIN accounts a ON a.id=c.account_id AND a.deleted=0 LEFT JOIN settlements s ON s.id=c.settlement_id WHERE c.status!='cancelled' ORDER BY c.id DESC",&[]).await? {
-            if !active.contains(&int(&c, "account_id")) { continue; }
-            if c["status"] == "open" && let Some(pid) = c["vendor_period_id"].as_i64() {
+        for mut c in all(
+            &mut db,
+            "SELECT c.*,a.deleted AS account_deleted,s.drift,vp.version AS vendor_period_version,vp.name AS vendor_period_name \
+             FROM cycles c \
+             JOIN accounts a ON a.id=c.account_id \
+             LEFT JOIN settlements s ON s.id=c.settlement_id \
+             LEFT JOIN vendor_periods vp ON vp.id=c.vendor_period_id \
+             WHERE c.status!='cancelled' ORDER BY c.id DESC",
+            &[],
+        )
+        .await?
+        {
+            if c["status"] == "open"
+                && let Some(pid) = c["vendor_period_id"].as_i64()
+            {
                 if let std::collections::btree_map::Entry::Vacant(entry) = vendor_cache.entry(pid) {
                     let end = c["bill_end"].as_str().or(c["end"].as_str()).unwrap_or(&now);
-                    entry.insert(self.vendor_calculation(&mut db, pid, end, None, false).await?);
+                    entry.insert(
+                        self.vendor_calculation_with_names(&mut db, pid, end, false, names.clone())
+                            .await?,
+                    );
                 }
-                let calc = array(&vendor_cache[&pid]["calculations"]).iter().find(|r|r["cycle"]["id"]==c["id"]).ok_or_else(Error::unavailable)?;
+                let calc = array(&vendor_cache[&pid]["calculations"])
+                    .iter()
+                    .find(|r| r["cycle"]["id"] == c["id"])
+                    .ok_or_else(Error::unavailable)?;
                 c["cost_fen"] = calc["cycle"]["cost_fen"].clone();
                 c["allocation_pending"] = calc["allocation_pending"].clone();
             }
@@ -473,7 +543,7 @@ impl Service {
             r["drift"] = json!(flag(&s, "drift"));
             r
         } else {
-            Self::fresh(&mut db).await?;
+            self.fresh(&mut db).await?;
             let now = time::now();
             let end = c["bill_end"].as_str().or(c["end"].as_str()).unwrap_or(&now);
             let gap = Self::coverage_error(&mut db, &c, end).await?;
@@ -487,7 +557,7 @@ impl Service {
             .await)
     }
     pub async fn inbox(&self, actor: &Value) -> Result<Value> {
-        let mut db = self.store.read().await?;
+        let mut db = self.store.conn().await?;
         let items = all(
             &mut db,
             "SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 100",

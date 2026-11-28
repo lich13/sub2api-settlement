@@ -4,6 +4,8 @@ use crate::source::Fingerprint;
 pub(super) struct Checkpoint {
     enabled: bool,
     mode: &'static str,
+    pub previous_mode: String,
+    pub previous_scanned: i64,
     pub watermark: i64,
     last_incremental: String,
     last_reconciled: String,
@@ -11,8 +13,13 @@ pub(super) struct Checkpoint {
 }
 
 impl Checkpoint {
-    pub async fn load(store: &Store, enabled: bool, incremental: bool) -> Result<Self> {
-        let mut db = store.read().await?;
+    pub async fn load(
+        store: &Store,
+        mem_incremental: Option<&str>,
+        enabled: bool,
+        incremental: bool,
+    ) -> Result<Self> {
+        let mut db = store.conn().await?;
         let previous = optional(&mut db, "SELECT * FROM rust_sync_state WHERE id=1", &[])
             .await?
             .unwrap_or(Value::Null);
@@ -22,6 +29,11 @@ impl Checkpoint {
                 time::parse(&time::now()).is_ok_and(|now| (now - at).whole_seconds() >= 86400)
             })
             .unwrap_or(true);
+        let db_inc = text(&previous, "last_incremental");
+        let effective_inc = match mem_incremental {
+            Some(m) if m > db_inc => m.to_owned(),
+            _ => db_inc.to_owned(),
+        };
         Ok(Self {
             enabled,
             mode: if !enabled {
@@ -33,8 +45,10 @@ impl Checkpoint {
             } else {
                 "incremental"
             },
+            previous_mode: text(&previous, "mode").to_owned(),
+            previous_scanned: int(&previous, "scanned_rows"),
             watermark: int(&previous, "watermark"),
-            last_incremental: text(&previous, "last_incremental").to_owned(),
+            last_incremental: effective_inc,
             last_reconciled: last.to_owned(),
             fingerprints: None,
         })
@@ -59,7 +73,7 @@ impl Checkpoint {
         ))
     }
     pub async fn roots_changed(&self, store: &Store, roots: &BTreeMap<i64, i64>) -> Result<bool> {
-        let mut db = store.read().await?;
+        let mut db = store.conn().await?;
         let rows = all(
             &mut db,
             "SELECT account_id,root_id FROM rust_sync_roots",
@@ -105,8 +119,14 @@ impl Checkpoint {
             }
             let start = time::instant(&format!("{day}T00:00:00Z"))?;
             let end = time::format(time::parse(&start)? + time::Duration::days(1));
-            let known_ids = sqlx::query_scalar::<_,i64>("SELECT id FROM usage WHERE account_id=? AND created_at>=? AND created_at<? ORDER BY id")
-                .bind(account).bind(&start).bind(&end).fetch_all(&mut *db).await?;
+            let known_ids = sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM usage WHERE account_id=? AND created_at>=? AND created_at<? ORDER BY id",
+            )
+            .bind(account)
+            .bind(&start)
+            .bind(&end)
+            .fetch_all(&mut *db)
+            .await?;
             scopes.push(Scope {
                 root: *roots
                     .get(&account)
@@ -120,22 +140,63 @@ impl Checkpoint {
         }
         Ok(scopes)
     }
-    pub async fn publish(&self, db: &mut Db, roots: &BTreeMap<i64, i64>) -> Result<()> {
+    pub async fn publish(
+        &self,
+        db: &mut Db,
+        roots: &BTreeMap<i64, i64>,
+        now: &str,
+        scanned_rows: i64,
+        max_id: i64,
+    ) -> Result<()> {
         if !self.enabled {
             return Ok(());
         }
-        let stats = one(
+        exec(
             db,
-            "SELECT COALESCE(max(id),0) AS watermark,count(*) AS count FROM rust_sync_stage",
-            &[],
+            "INSERT INTO rust_sync_state(id,watermark,last_incremental,last_reconciled,scanned_rows,mode) \
+             VALUES(1,?,?,?,?,?) \
+             ON CONFLICT(id) DO UPDATE SET \
+                watermark=excluded.watermark, \
+                last_incremental=excluded.last_incremental, \
+                last_reconciled=excluded.last_reconciled, \
+                scanned_rows=excluded.scanned_rows, \
+                mode=excluded.mode",
+            &[
+                json!(self.watermark.max(max_id)),
+                json!(now),
+                json!(if self.reconcile() {
+                    now
+                } else {
+                    &self.last_reconciled
+                }),
+                json!(scanned_rows),
+                json!(self.mode),
+            ],
         )
         .await?;
-        let now = time::now();
-        exec(db,"INSERT INTO rust_sync_state(id,watermark,last_incremental,last_reconciled,scanned_rows,mode) VALUES(1,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET watermark=excluded.watermark,last_incremental=excluded.last_incremental,last_reconciled=excluded.last_reconciled,scanned_rows=excluded.scanned_rows,mode=excluded.mode",&[
-            json!(self.watermark.max(int(&stats,"watermark"))),json!(now),
-            json!(if self.reconcile() { &now } else { &self.last_reconciled }),stats["count"].clone(),json!(self.mode)]).await?;
         if let Some(fingerprints) = &self.fingerprints {
-            exec(db, "DELETE FROM rust_usage_fingerprints", &[]).await?;
+            let current_keys: BTreeSet<(i64, &str)> = fingerprints
+                .iter()
+                .map(|f| (f.account_id, f.day.as_str()))
+                .collect();
+            let existing = all(
+                db,
+                "SELECT account_id,day FROM rust_usage_fingerprints",
+                &[],
+            )
+            .await?;
+            for row in existing {
+                let aid = int(&row, "account_id");
+                let day = text(&row, "day");
+                if !current_keys.contains(&(aid, day)) {
+                    exec(
+                        db,
+                        "DELETE FROM rust_usage_fingerprints WHERE account_id=? AND day=?",
+                        &[json!(aid), json!(day)],
+                    )
+                    .await?;
+                }
+            }
             for chunk in fingerprints.chunks(256) {
                 let mut q = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                     "INSERT INTO rust_usage_fingerprints(account_id,day,record_count,amount,digest) ",
@@ -147,6 +208,15 @@ impl Checkpoint {
                         .push_bind(&f.amount)
                         .push_bind(&f.digest);
                 });
+                q.push(
+                    " ON CONFLICT(account_id,day) DO UPDATE SET \
+                        record_count=excluded.record_count, \
+                        amount=excluded.amount, \
+                        digest=excluded.digest \
+                      WHERE rust_usage_fingerprints.record_count IS NOT excluded.record_count \
+                         OR rust_usage_fingerprints.amount IS NOT excluded.amount \
+                         OR rust_usage_fingerprints.digest IS NOT excluded.digest",
+                );
                 q.build().execute(&mut *db).await?;
             }
         }

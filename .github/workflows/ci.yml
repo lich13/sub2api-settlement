@@ -109,7 +109,7 @@ jobs:
         if: github.event_name == 'push'
         shell: bash
         run: |
-          docker save sub2api-settlement:${{ github.sha }} | gzip -1 > /tmp/settlement-release/sub2api-settlement-linux-amd64-image.tar.gz
+          docker save sub2api-settlement:${{ github.sha }} | gzip -6 > /tmp/settlement-release/sub2api-settlement-linux-amd64-image.tar.gz
           cd /tmp/settlement-release
           sha256sum sub2api-settlement-linux-amd64-image.tar.gz >> SHA256SUMS
       - if: github.event_name == 'push'

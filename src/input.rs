@@ -74,7 +74,7 @@ fn sha256(v: &Value, k: &str) -> Result<()> {
     Ok(())
 }
 fn date_time(s: &str) -> Result<String> {
-    time::normalize_datetime(s).ok_or_else(|| Error::invalid("时间格式无效"))
+    time::instant(s)
 }
 fn ids(v: &Value, k: &str, min: usize) -> Result<()> {
     let Some(values) = v[k].as_array() else {
@@ -111,6 +111,7 @@ fn normalize_vendor(kind: &str, mut v: Value) -> Result<Value> {
             "creditor_id",
             "start",
             "start_mode",
+            "cost_source",
             "members",
         ],
         "vendor-start-confirm" => &["version", "start", "members"],
@@ -130,10 +131,16 @@ fn normalize_vendor(kind: &str, mut v: Value) -> Result<Value> {
         v["start_mode"] = json!("exact");
     }
     for k in fields {
-        let optional = kind == "add-vendor-members" && *k == "period_version";
+        let optional = matches!(
+            (kind, *k),
+            ("add-vendor-members", "period_version") | ("edit-vendor-period", "cost_source")
+        );
         if !optional {
             required(&v, k)?;
         }
+    }
+    if fields.contains(&"cost_source") && v.get("cost_source").is_some() {
+        choice(&v, "cost_source", &["manual"], true)?;
     }
     if kind == "add-vendor-members" && v.get("period_version").is_none() {
         v["period_version"] = Value::Null;

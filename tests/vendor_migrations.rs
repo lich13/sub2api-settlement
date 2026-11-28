@@ -11,7 +11,6 @@ const LEGACY_SQL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/ledger/legacy-written.sql"
 );
-const VENDOR_SCHEMA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/vendor_schema.sql");
 const PUBLISHED_MIGRATION_CHECKSUMS: [&str; 7] = [
     "2f7d2bb503201536c4f0b51471b56dec24fa3e4a43eee98f777ef55e6f2ee176",
     "30d331e26fec4786252dbd5ba5353b477002a943ba971c3eb7765f2a36e46ac0",
@@ -99,8 +98,8 @@ async fn create_published_v7_ledger(path: &Path) {
 async fn create_published_v8_ledger(path: &Path) {
     create_published_v7_ledger(path).await;
     let mut db = connect(path).await;
-    let vendor_schema = fs::read_to_string(VENDOR_SCHEMA).expect("read vendor schema");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(vendor_schema.as_str()))
+    let vendor_schema = migrations::VENDOR_SCHEMA;
+    sqlx::raw_sql(vendor_schema)
         .execute(&mut db)
         .await
         .expect("apply published vendor schema");

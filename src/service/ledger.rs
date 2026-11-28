@@ -313,6 +313,7 @@ impl Service {
             self.sync_selection(&ids, end, None).await?;
         }
         let mut db = self.store.read().await?;
+        let names = Self::names(&mut db).await?;
         let mut prepared = Prepared::default();
         let mut vendor_cache = BTreeMap::<i64, Value>::new();
         for snap in cycles {
@@ -326,8 +327,14 @@ impl Service {
             let calc = if let Some(pid) = c["vendor_period_id"].as_i64() {
                 if let std::collections::btree_map::Entry::Vacant(entry) = vendor_cache.entry(pid) {
                     entry.insert(
-                        self.vendor_calculation(&mut db, pid, text(snap, "end"), None, true)
-                            .await?,
+                        self.vendor_calculation_with_names(
+                            &mut db,
+                            pid,
+                            text(snap, "end"),
+                            true,
+                            names.clone(),
+                        )
+                        .await?,
                     );
                 }
                 array(&vendor_cache[&pid]["calculations"])
@@ -336,7 +343,8 @@ impl Service {
                     .cloned()
                     .ok_or_else(Error::unavailable)?
             } else {
-                self.calculation(&mut db, &c, text(snap, "end")).await?
+                self.calculate_with_names(&mut db, &c, text(snap, "end"), names.clone())
+                    .await?
             };
             prepared
                 .calculations
@@ -354,7 +362,7 @@ impl Service {
             .await?;
             prepared.expenses.insert(
                 int(&expense, "id"),
-                self.expense_calculation(&mut db, &expense).await?,
+                Self::expense_calculation_with_names(&expense, &names)?,
             );
         }
         Ok(prepared)
@@ -385,7 +393,7 @@ impl Service {
             .map(|s| int(&s["cycle"], "id"))
             .collect();
         if !cycle_ids.is_empty() {
-            Self::fresh(db).await?;
+            self.fresh(db).await?;
         }
         let renewals: BTreeMap<_, _> = array(&data["renewals"])
             .iter()
@@ -466,9 +474,15 @@ impl Service {
                         .unwrap_or("请先确认周期起点并重新预览"),
                 ));
             }
-            if let Some(gap) = Self::coverage_error(db, &c, text(snap, "end")).await?
-                && c["cost_source"] != "upstream_bill"
-                && c["vendor_period_id"].is_null()
+            let bypass_gap = c["cost_source"] == "upstream_bill"
+                || c["vendor_period_id"]
+                    .as_i64()
+                    .and_then(|pid| vendor_periods.iter().find(|p| int(p, "id") == pid))
+                    .is_some_and(|vp| {
+                        !vp["bill_import_id"].is_null() && vp["manual_basis_id"].is_null()
+                    });
+            if !bypass_gap
+                && let Some(gap) = Self::coverage_error(db, &c, text(snap, "end")).await?
             {
                 return Err(Error::conflict(gap));
             }
@@ -491,14 +505,16 @@ impl Service {
             let renewal_name = c["name"].clone();
             let account = one(
                 db,
-                "SELECT name FROM accounts WHERE id=?",
+                "SELECT * FROM accounts WHERE id=?",
                 &[c["account_id"].clone()],
             )
             .await?;
             c["name"] = account["name"].clone();
             calc["cycle"]["name"] = c["name"].clone();
-            let records = calc["records"].take();
             let calc = without(calc, &["records"]);
+            let settled_cost_fen = calc["cycle"]["cost_fen"]
+                .as_i64()
+                .unwrap_or_else(|| int(&c, "cost_fen"));
             let sid = exec(
                 db,
                 "INSERT INTO settlements(cycle_id,snapshot,digest,created_at) VALUES(?,?,?,?)",
@@ -511,34 +527,43 @@ impl Service {
             )
             .await?
             .last_insert_rowid();
-            for chunk in array(&records).chunks(256) {
-                let mut q = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                    "INSERT INTO settlement_usage(settlement_id,usage_id,payload) ",
-                );
-                q.push_values(chunk, |mut b, r| {
-                    b.push_bind(sid).push_bind(int(r, "id")).push_bind(dumps(r));
-                });
-                q.build().execute(&mut *db).await?;
-            }
-            exec(db,"UPDATE cycles SET name=?,status='settled',end=?,settlement_id=?,version=version+1 WHERE id=?",&[c["name"].clone(),snap["end"].clone(),json!(sid),json!(cid)]).await?;
+            exec(
+                db,
+                "INSERT INTO settlement_usage(settlement_id,usage_id,payload) \
+                 SELECT ?,id,json_object('account_id',account_id,'amount',amount,'created_at',created_at,'id',id,'root_id',root_id,'user_id',user_id) \
+                 FROM usage WHERE root_id=? AND created_at>=? AND created_at<? ORDER BY id",
+                &[
+                    json!(sid),
+                    c["account_id"].clone(),
+                    c["start"].clone(),
+                    snap["end"].clone(),
+                ],
+            )
+            .await?;
+            exec(
+                db,
+                "UPDATE cycles SET name=?,cost_fen=?,status='settled',end=?,settlement_id=?,version=version+1 WHERE id=?",
+                &[
+                    c["name"].clone(),
+                    json!(settled_cost_fen),
+                    snap["end"].clone(),
+                    json!(sid),
+                    json!(cid),
+                ],
+            )
+            .await?;
             Self::create_orders(db, sid, &calc["allocations"], &c, false).await?;
             audit(
                 db,
                 actor,
                 "settle",
                 json!(cid),
-                &json!({"settlement_id":sid,"cost_fen":c["cost_fen"]}),
+                &json!({"settlement_id":sid,"cost_fen":settled_cost_fen}),
             )
             .await?;
             let mut result = json!({"cycle_id":cid,"settlement_id":sid});
-            if deletes.contains(&cid) {
+            if deletes.contains(&cid) && !flag(&account, "deleted") {
                 Self::assert_not_deleting(db, int(&c, "account_id")).await?;
-                let a = one(
-                    db,
-                    "SELECT * FROM accounts WHERE id=?",
-                    &[c["account_id"].clone()],
-                )
-                .await?;
                 let stamp = time::now();
                 let scope = if let Some(expected) = data
                     .get("delete_scopes")
@@ -552,16 +577,42 @@ impl Service {
                 } else {
                     None
                 };
-                let jid=exec(db,"INSERT INTO account_deletions(account_id,settlement_id,account_name,account_created_at,actor_id,session_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",&[a["id"].clone(),json!(sid),c["name"].clone(),a["created_at"].clone(),actor["id"].clone(),json!(session_id),json!(stamp),json!(stamp)]).await?.last_insert_rowid();
+                let jid = exec(
+                    db,
+                    "INSERT INTO account_deletions(account_id,settlement_id,account_name,account_created_at,actor_id,session_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                    &[
+                        account["id"].clone(),
+                        json!(sid),
+                        c["name"].clone(),
+                        account["created_at"].clone(),
+                        actor["id"].clone(),
+                        json!(session_id),
+                        json!(stamp),
+                        json!(stamp),
+                    ],
+                )
+                .await?
+                .last_insert_rowid();
                 if let Some(scope) = scope {
-                    exec(db,"INSERT INTO rust_deletion_scopes(deletion_id,digest,snapshot) VALUES(?,?,?)",&[json!(jid),scope["digest"].clone(),json!(dumps(&scope))]).await?;
+                    exec(
+                        db,
+                        "INSERT INTO rust_deletion_scopes(deletion_id,digest,snapshot) VALUES(?,?,?)",
+                        &[json!(jid), scope["digest"].clone(), json!(dumps(&scope))],
+                    )
+                    .await?;
                 }
-                jobs.push(json!({"id":jid,"account_id":a["id"],"status":"queued"}));
+                let saved_job = one(
+                    db,
+                    "SELECT * FROM account_deletions WHERE id=?",
+                    &[json!(jid)],
+                )
+                .await?;
+                jobs.push(without(saved_job, &["session_id", "account_created_at"]));
                 audit(
                     db,
                     actor,
                     "request_account_deletion",
-                    a["id"].clone(),
+                    account["id"].clone(),
                     &json!({"deletion_id":jid,"settlement_id":sid}),
                 )
                 .await?;
@@ -659,7 +710,6 @@ impl Service {
     }
     pub(super) async fn void_one(&self, db: &mut Db, actor: &Value, sid: i64) -> Result<Value> {
         admin(actor)?;
-        if optional(db,"SELECT 1 AS found FROM account_deletions WHERE settlement_id=? AND status IN ('queued','running','verify')",&[json!(sid)]).await?.is_some(){return Err(Error::conflict("账号删除处理中，暂不能作废结算"));}
         let s = one(db, "SELECT * FROM settlements WHERE id=?", &[json!(sid)]).await?;
         if s["status"] != "active" {
             return Err(Error::conflict("结算已作废"));
@@ -672,6 +722,28 @@ impl Service {
         .await?;
         if rows.iter().any(|o| o["status"] != "pending") {
             return Err(Error::conflict("已有报已付或结清订单，不能作废"));
+        }
+        if let Some(job) = optional(
+            db,
+            "SELECT * FROM account_deletions WHERE settlement_id=? AND status IN ('queued','running','verify','failed')",
+            &[json!(sid)],
+        )
+        .await?
+        {
+            exec(
+                db,
+                "UPDATE account_deletions SET status='cancelled',actor_id=?,session_id=NULL,error=NULL,version=version+1,updated_at=? WHERE id=?",
+                &[actor["id"].clone(), json!(time::now()), job["id"].clone()],
+            )
+            .await?;
+            audit(
+                db,
+                actor,
+                "cancel_account_deletion",
+                job["account_id"].clone(),
+                &json!({"deletion_id":job["id"],"reason":"settlement_voided"}),
+            )
+            .await?;
         }
         for bid in rows
             .iter()

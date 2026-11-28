@@ -10,6 +10,14 @@ fn positive_query(query: &BTreeMap<String, String>, key: &str, default: i64) -> 
     })
 }
 
+struct AuditFilter<'a> {
+    before: i64,
+    limit: i64,
+    action: &'a str,
+    from: Option<String>,
+    to: Option<String>,
+}
+
 /// Neutralize formulas before CSV quoting, including whitespace-prefixed formulas.
 fn csv_cell(value: &str) -> String {
     let first =
@@ -118,14 +126,6 @@ impl Service {
             }),
         )
     }
-    pub async fn deletion_scope(&self, actor: &Value, account_id: i64) -> Result<Value> {
-        admin(actor)?;
-        if !self.inventory.refresh(true).await["error"].is_null() {
-            return Err(Error::new(503, "无法核验删除范围，请稍后重试"));
-        }
-        let snapshot = self.inventory.state.read().await;
-        crate::deletions::scope(account_id, snapshot.rows.values().cloned().collect())
-    }
     pub async fn audit_log(
         &self,
         actor: &Value,
@@ -133,6 +133,30 @@ impl Service {
         export: bool,
     ) -> Result<Value> {
         admin(actor)?;
+        let f = Self::parse_audit_query(query, export)?;
+        let mut db = self.store.conn().await?;
+        let mut items = all(&mut db,
+            "SELECT a.*,COALESCE(u.name,'用户 #'||a.actor_id) AS actor_name FROM audit a LEFT JOIN users u ON u.id=a.actor_id WHERE a.id<? AND (?='' OR a.action=?) AND (? IS NULL OR a.created_at>=?) AND (? IS NULL OR a.created_at<?) ORDER BY a.id DESC LIMIT ?",
+            &[json!(f.before),json!(f.action),json!(f.action),json!(f.from),json!(f.from),json!(f.to),json!(f.to),json!(f.limit+1)]).await?;
+        let more = items.len() > f.limit as usize;
+        if export && more {
+            return Err(Error::new(413, "记录超过十万条，请缩小导出时间范围"));
+        }
+        items.truncate(f.limit as usize);
+        for item in &mut items {
+            item["payload"] = serde_json::from_str(text(item, "payload"))?;
+        }
+        let next = if more {
+            items.last().map(|v| v["id"].clone()).unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+        Ok(json!({"items":items,"next_before":next}))
+    }
+    fn parse_audit_query(
+        query: &BTreeMap<String, String>,
+        export: bool,
+    ) -> Result<AuditFilter<'_>> {
         let before = positive_query(query, "before", i64::MAX)?;
         let limit = if export {
             100_000
@@ -152,31 +176,56 @@ impl Service {
         if from.as_ref().zip(to.as_ref()).is_some_and(|(a, b)| a >= b) {
             return Err(Error::invalid("结束时间必须晚于开始时间"));
         }
-        let mut db = self.store.read().await?;
-        let mut items = all(&mut db,
-            "SELECT a.*,COALESCE(u.name,'用户 #'||a.actor_id) AS actor_name FROM audit a LEFT JOIN users u ON u.id=a.actor_id WHERE a.id<? AND (?='' OR a.action=?) AND (? IS NULL OR a.created_at>=?) AND (? IS NULL OR a.created_at<?) ORDER BY a.id DESC LIMIT ?",
-            &[json!(before),json!(action),json!(action),json!(from),json!(from),json!(to),json!(to),json!(limit+1)]).await?;
-        let more = items.len() > limit as usize;
-        if export && more {
-            return Err(Error::new(413, "记录超过十万条，请缩小导出时间范围"));
-        }
-        items.truncate(limit as usize);
-        for item in &mut items {
-            item["payload"] = serde_json::from_str(text(item, "payload"))?;
-        }
-        let next = if more {
-            items.last().map(|v| v["id"].clone()).unwrap_or(Value::Null)
-        } else {
-            Value::Null
-        };
-        Ok(json!({"items":items,"next_before":next}))
+        Ok(AuditFilter {
+            before,
+            limit,
+            action,
+            from,
+            to,
+        })
     }
     pub async fn audit_csv(
         &self,
         actor: &Value,
         query: &BTreeMap<String, String>,
     ) -> Result<Vec<u8>> {
-        let result = self.audit_log(actor, query, true).await?;
+        use futures_util::TryStreamExt;
+        use sqlx::Row;
+        admin(actor)?;
+        let f = Self::parse_audit_query(query, true)?;
+        let mut db = self.store.conn().await?;
+        let mut stream = sqlx::query(
+            "SELECT a.id,a.created_at,COALESCE(u.name,'用户 #'||a.actor_id) AS actor_name,a.action,a.entity_id,a.payload \
+             FROM audit a LEFT JOIN users u ON u.id=a.actor_id \
+             WHERE a.id<? AND (?='' OR a.action=?) AND (? IS NULL OR a.created_at>=?) AND (? IS NULL OR a.created_at<?) \
+             ORDER BY a.id DESC LIMIT ?",
+        )
+        .bind(f.before)
+        .bind(f.action)
+        .bind(f.action)
+        .bind(&f.from)
+        .bind(&f.from)
+        .bind(&f.to)
+        .bind(&f.to)
+        .bind(f.limit + 1)
+        .fetch(&mut *db);
+        let mut rows = Vec::new();
+        while let Some(r) = stream.try_next().await? {
+            if rows.len() == f.limit as usize {
+                return Err(Error::new(413, "记录超过十万条，请缩小导出时间范围"));
+            }
+            let entity = r
+                .try_get::<Option<i64>, _>(4)?
+                .map_or_else(|| "null".to_owned(), |id| id.to_string());
+            rows.push(vec![
+                r.try_get::<i64, _>(0)?.to_string(),
+                r.try_get::<String, _>(1)?,
+                r.try_get::<String, _>(2)?,
+                r.try_get::<String, _>(3)?,
+                entity,
+                r.try_get::<String, _>(5)?,
+            ]);
+        }
         csv_bytes(
             &[
                 "记录编号",
@@ -186,26 +235,24 @@ impl Service {
                 "关联编号",
                 "内容",
             ],
-            crate::json::array(&result["items"]).iter().map(|v| {
-                vec![
-                    int(v, "id").to_string(),
-                    text(v, "created_at").to_owned(),
-                    text(v, "actor_name").to_owned(),
-                    text(v, "action").to_owned(),
-                    v["entity_id"].to_string(),
-                    dumps(&v["payload"]),
-                ]
-            }),
+            rows,
         )
     }
     pub async fn operation_status(&self, actor: &Value) -> Result<Value> {
         admin(actor)?;
         let accounts = self.inventory.state.read().await.state();
-        let mut db = self.store.read().await?;
+        let mut db = self.store.conn().await?;
         let checkpoint = optional(&mut db, "SELECT * FROM rust_sync_state WHERE id=1", &[]).await?;
-        let jobs = store::one(&mut db,"SELECT COUNT(*) AS count FROM account_deletions WHERE status NOT IN ('done','cancelled')",&[],"删除任务状态不可用").await?;
+        let jobs = store::one(
+            &mut db,
+            "SELECT COUNT(*) AS count FROM account_deletions WHERE status NOT IN ('done','cancelled')",
+            &[],
+            "删除任务状态不可用",
+        )
+        .await?;
+        let (last_sync, sync_error) = self.sync_health(&mut db).await?;
         Ok(
-            json!({"last_sync":store::meta(&mut db,"last_sync").await?,"sync_error":store::meta(&mut db,"sync_error").await?,"accounts":accounts,"checkpoint":checkpoint,"pending_deletions":jobs["count"]}),
+            json!({"last_sync":last_sync,"sync_error":sync_error,"accounts":accounts,"checkpoint":checkpoint,"pending_deletions":jobs["count"]}),
         )
     }
 }

@@ -8,8 +8,6 @@ keys and tokens. No production database, session or upstream was used.
 - `ledger/legacy-written.sql` and `ledger/legacy-written-source.json` provide a
   restorable dump of a synthetic legacy ledger and its matching source snapshot
   for migration, backup and restart continuation tests.
-- `ledger/seed.sql` provides minimal synthetic seed rows for release packaging
-  and migration checks.
 - `session/legacy-restart.json` contains public synthetic cryptographic vectors
   for validating Fernet session rotation and restart continuation.
 

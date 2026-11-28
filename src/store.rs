@@ -83,8 +83,16 @@ impl Store {
     pub async fn read(&self) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
         Ok(self.reads.begin().await?)
     }
+    pub async fn conn(&self) -> Result<sqlx::pool::PoolConnection<sqlx::Sqlite>> {
+        Ok(self.reads.acquire().await?)
+    }
     pub async fn close(&self) {
         self.reads.close().await;
+        if let Ok(mut conn) = self.writes.acquire().await {
+            let _ = sqlx::raw_sql("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);")
+                .execute(&mut *conn)
+                .await;
+        }
         self.writes.close().await;
     }
 }

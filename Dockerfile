@@ -12,6 +12,13 @@ RUN pnpm build
 FROM ${RUST_IMAGE} AS backend
 WORKDIR /build
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY xtask/Cargo.toml ./xtask/Cargo.toml
+RUN mkdir -p src xtask/src \
+    && printf '' > src/lib.rs \
+    && printf 'fn main() {}\n' > src/main.rs \
+    && printf 'fn main() {}\n' > xtask/src/main.rs \
+    && cargo build --release --locked --bin settlement \
+    && rm -rf src xtask/src target/release/deps/libsettlement* target/release/deps/settlement* target/release/settlement
 COPY src ./src
 COPY xtask ./xtask
 RUN cargo build --release --locked --bin settlement
@@ -21,7 +28,7 @@ RUN useradd -u 10002 -M settlement
 ARG APP_REVISION=development
 ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ENV DATA_DIR=/data APP_REVISION=${APP_REVISION} SETTLEMENT_ASSETS=/app/frontend/dist
-LABEL org.opencontainers.image.title="Sub2API Settlement" org.opencontainers.image.version="0.13.3" org.opencontainers.image.revision=${APP_REVISION}
+LABEL org.opencontainers.image.title="Sub2API Settlement" org.opencontainers.image.version="0.14.0" org.opencontainers.image.revision=${APP_REVISION}
 WORKDIR /app
 COPY --from=backend /build/target/release/settlement ./settlement
 COPY --from=frontend /build/dist ./frontend/dist

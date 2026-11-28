@@ -1,7 +1,12 @@
 use futures_util::FutureExt;
 use settlement::{config::Config, error::Result, http::App};
-use std::{panic::AssertUnwindSafe, time::Duration};
-use tokio_util::sync::CancellationToken;
+use std::{
+    io::{Read, Write},
+    net::{SocketAddr, TcpStream},
+    panic::AssertUnwindSafe,
+    time::Duration,
+};
+use tokio::sync::watch;
 
 // Large bill results cross async and blocking workers. Share reclaimed pages
 // across those workers instead of retaining a separate allocation high-water
@@ -23,30 +28,49 @@ async fn main() {
         std::process::exit(1);
     }
 }
+
+fn tcp_healthcheck(bind: SocketAddr) -> Result<()> {
+    let target = if bind.ip().is_unspecified() {
+        SocketAddr::new(
+            if bind.is_ipv6() {
+                std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            } else {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            },
+            bind.port(),
+        )
+    } else {
+        bind
+    };
+    let timeout = Duration::from_secs(3);
+    let mut stream = TcpStream::connect_timeout(&target, timeout)
+        .map_err(|_| settlement::error::Error::unavailable())?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    stream
+        .write_all(
+            b"GET /settlement/healthz HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .map_err(|_| settlement::error::Error::unavailable())?;
+    let mut head = [0u8; 64];
+    let n = stream
+        .read(&mut head)
+        .map_err(|_| settlement::error::Error::unavailable())?;
+    let line = std::str::from_utf8(&head[..n]).unwrap_or("");
+    if !line.starts_with("HTTP/1.1 200") && !line.starts_with("HTTP/1.0 200") {
+        return Err(settlement::error::Error::unavailable());
+    }
+    Ok(())
+}
+
+async fn wait_stop(mut rx: watch::Receiver<bool>) {
+    let _ = rx.wait_for(|stopped| *stopped).await;
+}
+
 async fn run() -> Result<()> {
     let config = Config::env()?;
     let arguments = std::env::args().collect::<Vec<_>>();
     let ledger = config.data_dir.join("settlement.sqlite3");
-    if arguments
-        .get(1)
-        .is_some_and(|command| command == "reset-estimated")
-    {
-        let result = if arguments.len() == 3 && arguments[2] == "--check" {
-            settlement::maintenance::preview(&ledger).await?
-        } else if arguments.len() == 5 && arguments[2] == "--apply" && arguments[3] == "--digest" {
-            let _lock = settlement::keys::LedgerLock::acquire(&config.data_dir)?;
-            let store = settlement::store::Store::open(&ledger).await?;
-            let result = settlement::maintenance::reset_estimated(&store, &arguments[4]).await;
-            store.close().await;
-            result?
-        } else {
-            return Err(settlement::error::Error::invalid(
-                "用法：settlement reset-estimated --check 或 --apply --digest DIGEST",
-            ));
-        };
-        println!("{}", serde_json::to_string(&result)?);
-        return Ok(());
-    }
     if arguments.get(1).is_some_and(|command| command == "backup") {
         if arguments.len() != 4 || arguments[2] != "--output" {
             return Err(settlement::error::Error::invalid(
@@ -89,32 +113,18 @@ async fn run() -> Result<()> {
         return Ok(());
     }
     if arguments.get(1).map(String::as_str) == Some("healthcheck") {
-        let address = if config.bind.ip().is_unspecified() {
-            format!("127.0.0.1:{}", config.bind.port())
-        } else {
-            config.bind.to_string()
-        };
-        let response = reqwest::Client::new()
-            .get(format!("http://{address}/settlement/healthz"))
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await
-            .map_err(|_| settlement::error::Error::unavailable())?;
-        if !response.status().is_success() {
-            return Err(settlement::error::Error::unavailable());
-        }
-        return Ok(());
+        return tcp_healthcheck(config.bind);
     }
     if arguments.len() != 1 {
         return Err(settlement::error::Error::invalid(
-            "命令无效，可用命令：healthcheck、backup、migrate、rotate-session-key、reset-estimated",
+            "命令无效，可用命令：healthcheck、backup、migrate、rotate-session-key",
         ));
     }
     let app = App::new(config).await?;
     app.recover_deletions().await?;
     app.reminders.recover(&app).await?;
     let _ = app.service.sync(true).await;
-    let cancel = CancellationToken::new();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
     for kind in ["sync", "accounts", "deletions", "reminders"] {
         if kind == "reminders" && !app.reminders.enabled() {
@@ -124,13 +134,13 @@ async fn run() -> Result<()> {
             continue;
         }
         let app = app.clone();
-        let cancel = cancel.clone();
+        let cancel = cancel_rx.clone();
         tasks.spawn(async move {
             let mut failures = 0;
             loop {
                 if kind == "deletions" {
                     tokio::select! {
-                        _ = cancel.cancelled() => break,
+                        _ = wait_stop(cancel.clone()) => break,
                         _ = app.deletion_wake.notified() => {},
                         _ = tokio::time::sleep(Duration::from_secs(5)), if app.config.background => {},
                     }
@@ -156,7 +166,7 @@ async fn run() -> Result<()> {
                 if kind != "deletions" {
                     let delay = if kind == "sync" || kind == "reminders" { 60 + failures * 5 } else { 5 };
                     tokio::select! {
-                        _ = cancel.cancelled() => break,
+                        _ = wait_stop(cancel.clone()) => break,
                         _ = tokio::time::sleep(Duration::from_secs(delay)) => {},
                     }
                 }
@@ -164,7 +174,7 @@ async fn run() -> Result<()> {
         });
     }
     let listener = tokio::net::TcpListener::bind(app.config.bind).await?;
-    let stop = cancel.clone();
+    let stop = cancel_tx.clone();
     let server = axum::serve(
         listener,
         app.router()
@@ -172,20 +182,22 @@ async fn run() -> Result<()> {
     )
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
-        stop.cancel();
+        let _ = stop.send(true);
     });
     let result = server.await;
-    cancel.cancel();
+    let _ = cancel_tx.send(true);
     while let Some(result) = tasks.join_next().await {
         if result.is_err() {
             tracing::error!(task = "background", status = "stopped");
         }
     }
+    let _ = app.service.flush_sync_state().await;
     app.service.source.close().await;
     app.service.store.close().await;
     result?;
     Ok(())
 }
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
