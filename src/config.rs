@@ -32,6 +32,7 @@ impl Config {
         let verify_url = get("SUB2API_VERIFY_URL", "http://sub2api:8080")
             .trim_end_matches('/')
             .to_owned();
+        let read_only = get("SETTLEMENT_READ_ONLY", "false") == "true";
         Ok(Self {
             data_dir: PathBuf::from(get("DATA_DIR", "data")),
             source_url: get("SOURCE_DATABASE_URL", ""),
@@ -42,9 +43,8 @@ impl Config {
                 .parse()
                 .map_err(|_| Error::invalid("监听地址无效"))?,
             background: get("SETTLEMENT_BACKGROUND", "true") != "false",
-            read_only: get("SETTLEMENT_READ_ONLY", "false") == "true",
-            external_writes: get("SETTLEMENT_EXTERNAL_WRITES", "true") != "false"
-                && get("SETTLEMENT_READ_ONLY", "false") != "true",
+            read_only,
+            external_writes: !read_only && get("SETTLEMENT_EXTERNAL_WRITES", "true") != "false",
             test,
             revision: get("APP_REVISION", "development"),
             assets: PathBuf::from(get("SETTLEMENT_ASSETS", "frontend/dist")),

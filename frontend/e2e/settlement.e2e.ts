@@ -94,14 +94,17 @@ test("admin can reach settlement controls at desktop and narrow widths in both t
     await assertNoHorizontalOverflow(page);
   }
 
-  await page.route("**/settlement/api/v1/me", async (route) => {
+  await page.route("**/settlement/api/v1/bootstrap", async (route) => {
     const response = await route.fetch();
     const json = await response.json();
     await route.fulfill({
       response,
       json: {
         ...json,
-        name: "组织运营结算中心超长管理员名称验证_admin_super_long_identifier@example.invalid",
+        me: {
+          ...json.me,
+          name: "组织运营结算中心超长管理员名称验证_admin_super_long_identifier@example.invalid",
+        },
       },
     });
   });
@@ -122,7 +125,7 @@ test("admin can reach settlement controls at desktop and narrow widths in both t
     }
     await assertNoHorizontalOverflow(page);
   }
-  await page.unroute("**/settlement/api/v1/me");
+  await page.unroute("**/settlement/api/v1/bootstrap");
 });
 
 test("admin settles an account cycle and voids the resulting settlement", async ({ page, demo }) => {
@@ -331,4 +334,173 @@ test("admin settles an account group directly from local consumption, auto-archi
   expect(errBox!.y + errBox!.height).toBeLessThanOrEqual(480);
   expect(saveBox!.y + saveBox!.height).toBeLessThanOrEqual(480);
   await dialog.getByRole("button", { name: "取消", exact: true }).click();
+});
+
+test("primary and danger buttons keep semantic backgrounds on hover in light and dark themes", async ({ page, demo }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await loginAsAdmin(page, demo, "light");
+
+  // Create and settle a vendor group (without renewing/deleting) so VendorManager renders a real .button.danger ("确认归档").
+  const groupName = "E2E_悬停对比度校验组";
+  await page.getByRole("button", { name: "新建账号组", exact: true }).click();
+  let dialog = page.getByRole("dialog");
+  const startInput = dialog.getByLabel("共同起点（北京时间）");
+  const nowLocal = await startInput.inputValue();
+  const startMs = Date.parse(`${nowLocal.length === 16 ? `${nowLocal}:00` : nowLocal}+08:00`) - 5 * 24 * 3600 * 1000;
+  const startIso = new Date(startMs + 8 * 3600 * 1000).toISOString().slice(0, 19);
+  await dialog.getByLabel("账号组名称").fill(groupName);
+  await dialog.getByLabel("本期准确总成本（元）").fill("10.00");
+  await startInput.fill(startIso);
+  await dialog.getByRole("button", { name: "全选", exact: true }).click();
+  await dialog.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+
+  const contrastRatio = async (fgCss: string, bgCss: string) =>
+    page.evaluate(
+      ([fg, bg]) => {
+        const toRgb = (css: string) => {
+          const c = document.createElement("canvas");
+          c.width = 1;
+          c.height = 1;
+          const ctx = c.getContext("2d")!;
+          ctx.fillStyle = css;
+          ctx.fillRect(0, 0, 1, 1);
+          const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+          return [r, g, b];
+        };
+        const lum = ([r, g, b]: number[]) => {
+          const lin = [r, g, b].map((v) => {
+            const s = v / 255;
+            return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+          });
+          return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+        };
+        const l1 = lum(toRgb(fg));
+        const l2 = lum(toRgb(bg));
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      },
+      [fgCss, bgCss],
+    );
+
+  const group = page.locator(".vendor-group").filter({ hasText: groupName });
+  await group.locator("summary").click();
+  await group.getByRole("button", { name: "整组结算", exact: true }).click();
+  dialog = page.getByRole("dialog");
+  const settleGroup = dialog.getByRole("button", { name: "确认结算", exact: true });
+  await expect(settleGroup).toBeEnabled();
+  await settleGroup.click();
+  await expect(dialog).toHaveCount(0);
+
+  // Real toast icon contrast in light mode (dark --toast-bg must pair with high-contrast --toast-accent).
+  const toast = page.locator(".toast");
+  await expect(toast).toBeVisible();
+  const toastStyle = await toast.evaluate((el) => ({
+    fg: getComputedStyle(el.querySelector("svg")!).color,
+    bg: getComputedStyle(el).backgroundColor,
+  }));
+  expect(
+    await contrastRatio(toastStyle.fg, toastStyle.bg),
+    "light .toast svg contrast must be >= 4.5:1",
+  ).toBeGreaterThanOrEqual(4.5);
+
+  const resolveVar = async (cssVar: string) =>
+    page.evaluate((name) => {
+      const probe = document.createElement("span");
+      probe.style.backgroundColor = `var(${name})`;
+      document.body.append(probe);
+      const color = getComputedStyle(probe).backgroundColor;
+      probe.remove();
+      return color;
+    }, cssVar);
+
+  for (const theme of ["light", "dark"] as const) {
+    await loginAsAdmin(page, demo, theme);
+    const accentBg = await resolveVar("--accent");
+    const dangerBg = await resolveVar("--danger");
+    const hoverBg = await resolveVar("--hover");
+
+    // 1. Real .button.primary and plain .button inside settlement modal.
+    const accountRow = page.locator(".accounts-table tbody tr").filter({ hasText: "OpenAI Plus" });
+    await accountRow.getByRole("button", { name: "结算", exact: true }).click();
+    dialog = page.getByRole("dialog");
+    const primaryBtn = dialog.getByRole("button", { name: "确认结算", exact: true });
+    await expect(primaryBtn).toBeEnabled();
+    await primaryBtn.hover();
+    const primaryHover = await primaryBtn.evaluate((el) => ({
+      fg: getComputedStyle(el).color,
+      bg: getComputedStyle(el).backgroundColor,
+      filter: getComputedStyle(el).filter,
+    }));
+    expect(primaryHover.bg, `${theme} .button.primary:hover must keep --accent`).toBe(accentBg);
+    expect(primaryHover.bg).not.toBe(hoverBg);
+    expect(primaryHover.filter).toContain("brightness(0.95)");
+    expect(
+      await contrastRatio(primaryHover.fg, primaryHover.bg),
+      `${theme} .button.primary:hover text contrast must be >= 4.5:1`,
+    ).toBeGreaterThanOrEqual(4.5);
+
+    const cancelBtn = dialog.getByRole("button", { name: "取消", exact: true });
+    await cancelBtn.hover();
+    const cancelHoverBg = await cancelBtn.evaluate((el) => getComputedStyle(el).backgroundColor);
+    expect(cancelHoverBg, `${theme} plain .button:hover must use --hover`).toBe(hoverBg);
+    await cancelBtn.click();
+    await expect(dialog).toHaveCount(0);
+
+    // 2. Real .button.danger inside VendorManager archive confirmation panel.
+    const settledGroup = page.locator(".vendor-group").filter({ hasText: groupName });
+    await settledGroup.locator("summary").click();
+    await settledGroup.getByRole("button", { name: "管理账号组", exact: true }).click();
+    dialog = page.getByRole("dialog");
+    await expect(dialog.getByRole("heading", { name: "账号组管理" })).toBeVisible();
+    const vendorCard = dialog.locator(".allocation").filter({ hasText: groupName });
+    await vendorCard.getByRole("button", { name: "归档", exact: true }).click();
+    const dangerBtn = dialog.getByRole("button", { name: "确认归档", exact: true });
+    await expect(dangerBtn).toBeVisible();
+    await dangerBtn.hover();
+    const dangerHover = await dangerBtn.evaluate((el) => ({
+      fg: getComputedStyle(el).color,
+      bg: getComputedStyle(el).backgroundColor,
+      filter: getComputedStyle(el).filter,
+    }));
+    expect(dangerHover.bg, `${theme} .button.danger:hover must keep --danger`).toBe(dangerBg);
+    expect(dangerHover.bg).not.toBe(hoverBg);
+    expect(dangerHover.filter).toContain("brightness(0.95)");
+    expect(
+      await contrastRatio(dangerHover.fg, dangerHover.bg),
+      `${theme} .button.danger:hover text contrast must be >= 4.5:1`,
+    ).toBeGreaterThanOrEqual(4.5);
+    await dialog.getByRole("button", { name: "取消", exact: true }).click();
+    await dialog.getByRole("button", { name: "关闭" }).click();
+    await expect(dialog).toHaveCount(0);
+
+    // 3. Real WCAG AA >= 4.5:1 contrast check on .form-error and inactive .segments buttons.
+
+    await page.getByRole("button", { name: "新建账号组", exact: true }).click();
+    dialog = page.getByRole("dialog");
+    await dialog.getByLabel("账号组名称").fill("对比度校验");
+    await dialog.getByLabel("本期准确总成本（元）").fill("10.00");
+    await dialog.getByRole("button", { name: "保存", exact: true }).click();
+    const formError = dialog.locator(".modal-footer .form-error");
+    await expect(formError).toBeVisible();
+    const errStyle = await formError.evaluate((el) => ({
+      fg: getComputedStyle(el).color,
+      bg: getComputedStyle(el).backgroundColor,
+    }));
+    expect(
+      await contrastRatio(errStyle.fg, errStyle.bg),
+      `${theme} .form-error contrast must be >= 4.5:1`,
+    ).toBeGreaterThanOrEqual(4.5);
+    await dialog.getByRole("button", { name: "取消", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+
+    await page.getByRole("navigation", { name: "结算导航" }).getByRole("button", { name: "管理" }).click();
+    const segStyle = await page.locator(".segments button:not(.active)").first().evaluate((el) => ({
+      fg: getComputedStyle(el).color,
+      bg: getComputedStyle(el.parentElement!).backgroundColor,
+    }));
+    expect(
+      await contrastRatio(segStyle.fg, segStyle.bg),
+      `${theme} inactive .segments button contrast must be >= 4.5:1`,
+    ).toBeGreaterThanOrEqual(4.5);
+  }
 });

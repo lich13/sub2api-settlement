@@ -160,7 +160,41 @@ CREATE INDEX IF NOT EXISTS settlement_cycle ON settlements(cycle_id);
 CREATE INDEX IF NOT EXISTS settlement_active_drift ON settlements(status, drift);
 CREATE INDEX IF NOT EXISTS bill_preview_cycle ON bill_previews(cycle_id, actor_id);
 CREATE INDEX IF NOT EXISTS vendor_bill_preview_period ON vendor_bill_previews(vendor_period_id, actor_id);
+CREATE INDEX IF NOT EXISTS cycle_settlement ON cycles(settlement_id);
+CREATE INDEX IF NOT EXISTS deletion_status_id ON account_deletions(status, id);
+CREATE INDEX IF NOT EXISTS notification_user_id ON notifications(user_id, id DESC);
+CREATE INDEX IF NOT EXISTS session_expires ON sessions(expires_at);
+CREATE INDEX IF NOT EXISTS session_user_expires ON sessions(user_id, expires_at DESC);
+CREATE INDEX IF NOT EXISTS vendor_period_open ON vendor_periods(id) WHERE status='open';
+CREATE INDEX IF NOT EXISTS expense_open ON expenses(id) WHERE status='open';
+CREATE INDEX IF NOT EXISTS order_payer_id ON orders(payer_id, id DESC);
+CREATE INDEX IF NOT EXISTS order_creditor_id ON orders(creditor_id, id DESC);
 "#;
+
+const DROPPED_LEGACY_INDEXES: &[&str] =
+    &["usage_account_time", "rust_stage_root", "usage_root_time"];
+
+const EXPECTED_CONVERGED_INDEXES: &[&str] = &[
+    "usage_root_time_id",
+    "notification_user_read",
+    "order_settlement",
+    "order_batch",
+    "order_status_id",
+    "netting_user_b",
+    "settlement_cycle",
+    "settlement_active_drift",
+    "bill_preview_cycle",
+    "vendor_bill_preview_period",
+    "cycle_settlement",
+    "deletion_status_id",
+    "notification_user_id",
+    "session_expires",
+    "session_user_expires",
+    "vendor_period_open",
+    "expense_open",
+    "order_payer_id",
+    "order_creditor_id",
+];
 
 #[derive(Serialize)]
 pub struct Inspection {
@@ -342,7 +376,21 @@ pub(super) async fn apply(db: &mut SqliteConnection) -> Result<()> {
         )
         .await?;
     }
-    sqlx::raw_sql(INDEX_CONVERGENCE).execute(&mut *db).await?;
+    let existing_indexes: std::collections::HashSet<String> =
+        sqlx::query_scalar::<_, String>("SELECT name FROM sqlite_schema WHERE type='index'")
+            .fetch_all(&mut *db)
+            .await?
+            .into_iter()
+            .collect();
+    let indexes_converged = DROPPED_LEGACY_INDEXES
+        .iter()
+        .all(|name| !existing_indexes.contains(*name))
+        && EXPECTED_CONVERGED_INDEXES
+            .iter()
+            .all(|name| existing_indexes.contains(*name));
+    if !indexes_converged {
+        sqlx::raw_sql(INDEX_CONVERGENCE).execute(&mut *db).await?;
+    }
     let integrity = all(db, "PRAGMA foreign_key_check", &[]).await?;
     if !integrity.is_empty() {
         return Err(Error::conflict("迁移后的账本外键检查未通过"));

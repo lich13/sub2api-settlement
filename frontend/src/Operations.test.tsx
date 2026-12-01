@@ -137,7 +137,7 @@ describe("AuditLog", () => {
     const oldPage = deferred<Response>();
     const fetcher = vi.fn<typeof fetch>(input => {
       const path = String(input);
-      if (path.endsWith("/audit?")) return oldPage.promise;
+      if (path.endsWith("/audit")) return oldPage.promise;
       if (path.includes("/audit?action=settle")) {
         return Promise.resolve(response({ items: [audit(2, "settle", "new result")], next_before: null }));
       }
@@ -239,5 +239,33 @@ describe("AuditLog", () => {
       expect(optionValues).not.toContain(key);
       expect(dom.host!.textContent).toContain(label);
     }
+  });
+
+  it("builds clean pagination query strings without stray ?& when unfiltered", async () => {
+    const fetcher = vi.fn<typeof fetch>(async (input) => {
+      const path = String(input);
+      if (path.includes("before=10")) {
+        return response({ items: [audit(9, "settle", "page 2")], next_before: null });
+      }
+      return response({ items: [audit(10, "settle", "page 1")], next_before: 10 });
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    await mount(<AuditLog />);
+    expect(String(fetcher.mock.calls[0][0])).toBe("/settlement/api/v1/audit");
+
+    const more = Array.from(dom.host!.querySelectorAll<HTMLButtonElement>("button"))
+      .find((b) => b.textContent?.trim() === "加载更多")!;
+    await act(async () => {
+      more.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await flush();
+
+    const page2Path = String(fetcher.mock.calls[1][0]);
+    expect(page2Path).toBe("/settlement/api/v1/audit?before=10");
+    expect(page2Path).not.toContain("?&");
+    expect(dom.host!.textContent).toContain("page 2");
   });
 });

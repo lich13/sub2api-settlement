@@ -3,7 +3,7 @@
 import { act } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { SettleForm } from "./SettleForm";
-import { VendorBillPanel } from "./Vendors";
+import { VendorBillPanel } from "./VendorBillPanel";
 import {
   advance,
   click,

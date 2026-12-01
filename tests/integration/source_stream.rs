@@ -271,8 +271,8 @@ async fn malformed_fixture_row_after_first_batch_does_not_publish_partial_usage(
         .unwrap();
     db.commit().await.unwrap();
     assert_eq!(
-        staged, 2048,
-        "the parser must fail after streaming one full batch"
+        staged, 2047,
+        "the parser must fail after streaming one full batch (excluding already-present row 1)"
     );
 
     app.service.source.close().await;

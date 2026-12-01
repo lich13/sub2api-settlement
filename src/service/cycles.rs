@@ -134,7 +134,11 @@ impl Service {
         {
             return Err(Error::invalid(gap));
         }
-        if start >= limit {
+        if if end.is_some() {
+            start >= limit
+        } else {
+            start > limit
+        } {
             return Err(Error::invalid("开始时间必须早于结束时间"));
         }
         if optional(db,"SELECT 1 AS found FROM cycles WHERE account_id=? AND status='cancelled' AND start_locked=1 AND start>?",&[json!(account),json!(start)]).await?.is_some(){return Err(Error::conflict("重新配置不能早于已锁定的升级付费起点"));}
@@ -478,8 +482,17 @@ impl Service {
         } else {
             HashSet::new()
         };
-        for uid in ids.difference(&existing) {
-            require_active_user(db, json!(uid), "参与用户或垫付人不可用").await?;
+        let new_uids: Vec<i64> = ids.difference(&existing).copied().collect();
+        if !new_uids.is_empty() {
+            let active_count = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM users WHERE id IN (SELECT value FROM json_each(?)) AND deleted=0 AND status='active'",
+            )
+            .bind(dumps(&new_uids))
+            .fetch_one(&mut *db)
+            .await?;
+            if active_count as usize != new_uids.len() {
+                return Err(Error::new(404, "参与用户或垫付人不可用"));
+            }
         }
         if old
             .as_ref()

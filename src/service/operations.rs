@@ -1,5 +1,6 @@
 use super::*;
 use crate::store::{all, optional};
+use std::borrow::Cow;
 
 fn positive_query(query: &BTreeMap<String, String>, key: &str, default: i64) -> Result<i64> {
     query.get(key).map_or(Ok(default), |s| {
@@ -19,30 +20,41 @@ struct AuditFilter<'a> {
 }
 
 /// Neutralize formulas before CSV quoting, including whitespace-prefixed formulas.
-fn csv_cell(value: &str) -> String {
+fn csv_cell(value: &str) -> Cow<'_, str> {
     let first =
         value.trim_start_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{feff}');
     if first.starts_with(['=', '+', '-', '@']) {
-        format!("'{value}")
+        Cow::Owned(format!("'{value}"))
     } else {
-        value.to_owned()
+        Cow::Borrowed(value)
     }
+}
+
+fn write_csv_row<'a>(
+    writer: &mut csv::Writer<Vec<u8>>,
+    cells: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    for cell in cells {
+        writer
+            .write_field(csv_cell(cell).as_bytes())
+            .map_err(|_| Error::unavailable())?;
+    }
+    writer
+        .write_record(None::<&[u8]>)
+        .map_err(|_| Error::unavailable())
 }
 
 pub fn csv_bytes(headers: &[&str], rows: impl IntoIterator<Item = Vec<String>>) -> Result<Vec<u8>> {
     let mut writer = csv::WriterBuilder::new()
         .terminator(csv::Terminator::CRLF)
-        .from_writer(Vec::new());
+        .from_writer(b"\xef\xbb\xbf".to_vec());
     writer
         .write_record(headers)
         .map_err(|_| Error::unavailable())?;
     for row in rows {
-        writer
-            .write_record(row.iter().map(|v| csv_cell(v)))
-            .map_err(|_| Error::unavailable())?;
+        write_csv_row(&mut writer, row.iter().map(String::as_str))?;
     }
-    let bytes = writer.into_inner().map_err(|_| Error::unavailable())?;
-    Ok([b"\xef\xbb\xbf".as_slice(), &bytes].concat())
+    writer.into_inner().map_err(|_| Error::unavailable())
 }
 
 pub(super) fn unmatched_and_outside(result: &Value) -> impl Iterator<Item = (&Value, bool)> {
@@ -130,18 +142,14 @@ impl Service {
         &self,
         actor: &Value,
         query: &BTreeMap<String, String>,
-        export: bool,
     ) -> Result<Value> {
         admin(actor)?;
-        let f = Self::parse_audit_query(query, export)?;
+        let f = Self::parse_audit_query(query, false)?;
         let mut db = self.store.conn().await?;
         let mut items = all(&mut db,
             "SELECT a.*,COALESCE(u.name,'用户 #'||a.actor_id) AS actor_name FROM audit a LEFT JOIN users u ON u.id=a.actor_id WHERE a.id<? AND (?='' OR a.action=?) AND (? IS NULL OR a.created_at>=?) AND (? IS NULL OR a.created_at<?) ORDER BY a.id DESC LIMIT ?",
             &[json!(f.before),json!(f.action),json!(f.action),json!(f.from),json!(f.from),json!(f.to),json!(f.to),json!(f.limit+1)]).await?;
         let more = items.len() > f.limit as usize;
-        if export && more {
-            return Err(Error::new(413, "记录超过十万条，请缩小导出时间范围"));
-        }
         items.truncate(f.limit as usize);
         for item in &mut items {
             item["payload"] = serde_json::from_str(text(item, "payload"))?;
@@ -194,6 +202,19 @@ impl Service {
         admin(actor)?;
         let f = Self::parse_audit_query(query, true)?;
         let mut db = self.store.conn().await?;
+        let mut writer = csv::WriterBuilder::new()
+            .terminator(csv::Terminator::CRLF)
+            .from_writer(b"\xef\xbb\xbf".to_vec());
+        writer
+            .write_record([
+                "记录编号",
+                "时间（UTC）",
+                "操作人",
+                "操作",
+                "关联编号",
+                "内容",
+            ])
+            .map_err(|_| Error::unavailable())?;
         let mut stream = sqlx::query(
             "SELECT a.id,a.created_at,COALESCE(u.name,'用户 #'||a.actor_id) AS actor_name,a.action,a.entity_id,a.payload \
              FROM audit a LEFT JOIN users u ON u.id=a.actor_id \
@@ -209,34 +230,33 @@ impl Service {
         .bind(&f.to)
         .bind(f.limit + 1)
         .fetch(&mut *db);
-        let mut rows = Vec::new();
+        let mut count = 0usize;
         while let Some(r) = stream.try_next().await? {
-            if rows.len() == f.limit as usize {
+            if count == f.limit as usize {
                 return Err(Error::new(413, "记录超过十万条，请缩小导出时间范围"));
             }
+            let id = r.try_get::<i64, _>(0)?.to_string();
+            let created_at: &str = r.try_get(1)?;
+            let actor_name: &str = r.try_get(2)?;
+            let action: &str = r.try_get(3)?;
             let entity = r
                 .try_get::<Option<i64>, _>(4)?
                 .map_or_else(|| "null".to_owned(), |id| id.to_string());
-            rows.push(vec![
-                r.try_get::<i64, _>(0)?.to_string(),
-                r.try_get::<String, _>(1)?,
-                r.try_get::<String, _>(2)?,
-                r.try_get::<String, _>(3)?,
-                entity,
-                r.try_get::<String, _>(5)?,
-            ]);
+            let payload: &str = r.try_get(5)?;
+            write_csv_row(
+                &mut writer,
+                [
+                    id.as_str(),
+                    created_at,
+                    actor_name,
+                    action,
+                    entity.as_str(),
+                    payload,
+                ],
+            )?;
+            count += 1;
         }
-        csv_bytes(
-            &[
-                "记录编号",
-                "时间（UTC）",
-                "操作人",
-                "操作",
-                "关联编号",
-                "内容",
-            ],
-            rows,
-        )
+        writer.into_inner().map_err(|_| Error::unavailable())
     }
     pub async fn operation_status(&self, actor: &Value) -> Result<Value> {
         admin(actor)?;

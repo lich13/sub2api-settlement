@@ -31,6 +31,8 @@ export async function click(element: HTMLElement) {
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
+    await vi.dynamicImportSettled();
+    await Promise.resolve();
   });
 }
 
@@ -43,6 +45,8 @@ export async function advance(ms: number) {
 export async function flush() {
   await act(async () => {
     await Promise.resolve();
+    await Promise.resolve();
+    await vi.dynamicImportSettled();
     await Promise.resolve();
     await Promise.resolve();
   });

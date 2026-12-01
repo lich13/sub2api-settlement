@@ -142,6 +142,9 @@ async fn run() -> Result<()> {
     let _ = app.service.sync(true).await;
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
+    if app.config.background {
+        app.service.inventory.set_background_running(true);
+    }
     for kind in ["sync", "accounts", "deletions", "reminders"] {
         if kind == "reminders" && !app.reminders.enabled() {
             continue;
@@ -158,14 +161,14 @@ async fn run() -> Result<()> {
                     tokio::select! {
                         _ = wait_stop(cancel.clone()) => break,
                         _ = app.deletion_wake.notified() => {},
-                        _ = tokio::time::sleep(Duration::from_secs(5)), if app.config.background => {},
+                        _ = tokio::time::sleep(Duration::from_secs(60)), if app.config.background => {},
                     }
                 }
                 let tick = AssertUnwindSafe(async {
                     match kind {
                         "sync" => app.service.sync(false).await,
                         "accounts" => {
-                            if app.service.inventory.refresh(false).await["error"].is_null() { Ok(()) }
+                            if app.service.inventory.refresh_background().await["error"].is_null() { Ok(()) }
                             else { Err(settlement::error::Error::unavailable()) }
                         },
                         "reminders" => app.reminders.tick(&app).await,
@@ -175,7 +178,11 @@ async fn run() -> Result<()> {
                 let ok = matches!(tick, Ok(Ok(())));
                 if tick.is_err() {
                     tracing::error!(task=kind, status="restarting");
-                    if kind == "deletions" { let _ = app.recover_deletions().await; }
+                    if kind == "deletions"
+                        && let Err(err) = app.recover_deletions().await
+                    {
+                        tracing::warn!(error = %err, "recover_deletions after panic failed");
+                    }
                 }
                 failures = if ok { 0 } else { (failures + 1).min(4) };
                 tracing::debug!(task=kind, failures, request_capacity=app.requests.available_permits(), calculation_capacity=app.service.cpu.available_permits());
@@ -207,7 +214,9 @@ async fn run() -> Result<()> {
             tracing::error!(task = "background", status = "stopped");
         }
     }
-    let _ = app.service.flush_sync_state().await;
+    if let Err(err) = app.service.flush_sync_state().await {
+        tracing::warn!(error = %err, "flush_sync_state during shutdown failed");
+    }
     app.service.source.close().await;
     app.service.store.close().await;
     result?;

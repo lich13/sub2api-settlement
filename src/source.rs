@@ -70,7 +70,8 @@ impl Source {
         let opts =
             PgConnectOptions::from_str(&config.source_url).map_err(|_| Error::unavailable())?;
         let pool = PgPoolOptions::new()
-            .max_connections(3)
+            .max_connections(2)
+            .idle_timeout(Duration::from_secs(60))
             .acquire_timeout(Duration::from_secs(8))
             .after_connect(|c, _| {
                 Box::pin(async move {
@@ -86,6 +87,7 @@ impl Source {
             .connect_lazy_with(opts.clone());
         let accounts_pool = PgPoolOptions::new()
             .max_connections(1)
+            .idle_timeout(Duration::from_secs(60))
             .acquire_timeout(Duration::from_secs(3))
             .after_connect(|c, _| {
                 Box::pin(async move {
@@ -205,7 +207,7 @@ impl Source {
 
 async fn declare_cursor(tx: &mut sqlx::PgConnection, filter: &Filter) -> Result<()> {
     let mut q = sqlx::QueryBuilder::new(
-        "DECLARE settlement_usage NO SCROLL CURSOR FOR SELECT id,account_id,user_id,total_cost::text AS amount,created_at,request_id,upstream_request_id,model,requested_model,upstream_model,upstream_response_model,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens FROM usage_logs",
+        "DECLARE settlement_usage NO SCROLL CURSOR FOR SELECT id,account_id,user_id,total_cost::text AS amount,created_at,request_id,upstream_request_id,model,requested_model,upstream_model,upstream_response_model,input_tokens::bigint,output_tokens::bigint,cache_read_tokens::bigint,cache_creation_tokens::bigint FROM usage_logs",
     );
     if let Filter::Scopes(Some(scopes)) = filter {
         let ranges = scopes
@@ -225,10 +227,11 @@ async fn declare_cursor(tx: &mut sqlx::PgConnection, filter: &Filter) -> Result<
             .push("::jsonb) AS r(accounts bigint[],lower timestamptz,upper timestamptz) JOIN usage_logs u ON u.account_id=ANY(r.accounts) AND u.created_at>=r.lower AND u.created_at<r.upper UNION SELECT unnest(")
             .push_bind(known).push("::bigint[]))");
     } else if let Filter::Incremental { watermark, since } = filter {
-        q.push(" WHERE id>")
+        q.push(" WHERE id IN (SELECT id FROM usage_logs WHERE id>")
             .push_bind(*watermark)
-            .push(" OR created_at>=")
-            .push_bind(time::parse(since)?);
+            .push(" UNION SELECT id FROM usage_logs WHERE created_at>=")
+            .push_bind(time::parse(since)?)
+            .push(")");
     }
     q.push(" ORDER BY id");
     q.build().persistent(false).execute(tx).await?;
@@ -246,11 +249,6 @@ pub struct SourceRow {
     pub amount: String,
     pub created_at: String,
     pub detail: RequestDetail,
-}
-fn opt_token(r: &sqlx::postgres::PgRow, key: &str) -> Result<Option<i64>> {
-    Ok(r.try_get::<Option<i32>, _>(key)
-        .map(|v| v.map(i64::from))
-        .or_else(|_| r.try_get::<Option<i64>, _>(key))?)
 }
 pub struct Snapshot {
     pub header: Header,
@@ -280,22 +278,22 @@ impl Snapshot {
                 let mut output = Vec::with_capacity(rows.len());
                 for r in rows {
                     output.push(SourceRow {
-                        id: r.try_get("id")?,
-                        account_id: r.try_get("account_id")?,
-                        user_id: r.try_get("user_id")?,
-                        amount: Decimal::parse(&r.try_get::<String, _>("amount")?)?.to_string(),
-                        created_at: time::format(r.try_get("created_at")?),
+                        id: r.try_get(0)?,
+                        account_id: r.try_get(1)?,
+                        user_id: r.try_get(2)?,
+                        amount: Decimal::parse(r.try_get::<&str, _>(3)?)?.to_string(),
+                        created_at: time::format(r.try_get(4)?),
                         detail: RequestDetail {
-                            cache_creation_tokens: opt_token(&r, "cache_creation_tokens")?,
-                            cache_read_tokens: opt_token(&r, "cache_read_tokens")?,
-                            input_tokens: opt_token(&r, "input_tokens")?,
-                            model: r.try_get("model")?,
-                            output_tokens: opt_token(&r, "output_tokens")?,
-                            request_id: r.try_get("request_id")?,
-                            requested_model: r.try_get("requested_model")?,
-                            upstream_model: r.try_get("upstream_model")?,
-                            upstream_request_id: r.try_get("upstream_request_id")?,
-                            upstream_response_model: r.try_get("upstream_response_model")?,
+                            request_id: r.try_get(5)?,
+                            upstream_request_id: r.try_get(6)?,
+                            model: r.try_get(7)?,
+                            requested_model: r.try_get(8)?,
+                            upstream_model: r.try_get(9)?,
+                            upstream_response_model: r.try_get(10)?,
+                            input_tokens: r.try_get(11)?,
+                            output_tokens: r.try_get(12)?,
+                            cache_read_tokens: r.try_get(13)?,
+                            cache_creation_tokens: r.try_get(14)?,
                         },
                     });
                 }

@@ -1,7 +1,7 @@
-import { memo } from "react";
+import { memo, useMemo } from "react";
 import { ChevronDown } from "./Icons";
-import { money, date } from "./api";
-import { Empty } from "./Forms";
+import { date, money } from "./format";
+import { Empty, SkeletonCards, SkeletonList } from "./ui";
 import type { Actor, NetBalance, NetDetail, NetPayment, Order } from "./types";
 
 const person = (value: NetBalance, id: number | null) =>
@@ -9,13 +9,31 @@ const person = (value: NetBalance, id: number | null) =>
 const pairKey = (value: NetBalance) => `${value.user_a}:${value.user_b}`;
 const empty = <Empty text="暂无账单" />;
 
-export function NettingReceivables({ balances }: { balances: NetBalance[] }) {
-  const items = balances.filter((b) => b.amount_fen > 0 && b.creditor_id !== null);
+export const NettingReceivables = memo(function NettingReceivables({
+  balances,
+  loading = false,
+}: {
+  balances: NetBalance[];
+  loading?: boolean;
+}) {
+  const items = useMemo(
+    () => balances.filter((b) => b.amount_fen > 0 && b.creditor_id !== null),
+    [balances],
+  );
+  const totalFen = useMemo(
+    () => items.reduce((s, b) => s + b.amount_fen, 0),
+    [items],
+  );
+  if (loading && !items.length) {
+    return <SkeletonList rows={3} />;
+  }
   return (
     <section className="receivable-panel" aria-label="待收订单">
       <div className="receivable-summary">
         <span>待收合计</span>
-        <strong>{money(items.reduce((s, b) => s + b.amount_fen, 0))}</strong>
+        <strong className={totalFen === 0 ? "amount-zero" : undefined}>
+          {money(totalFen)}
+        </strong>
       </div>
       <div className="receivable-list">
         {items.map((b) => (
@@ -36,7 +54,7 @@ export function NettingReceivables({ balances }: { balances: NetBalance[] }) {
       </div>
     </section>
   );
-}
+});
 
 export function NettingDetails({ value }: { value: NetDetail }) {
   return (
@@ -76,7 +94,7 @@ export function NettingDetails({ value }: { value: NetDetail }) {
               <div className="netting-order" key={o.id}>
                 <div>
                   <strong>{o.account_name}</strong>
-                  <span>
+                  <span className="mono">
                     订单 #{o.id}
                     {o.batch_id ? ` · 合并单 #${o.batch_id}` : ""}
                   </span>
@@ -109,6 +127,7 @@ export const NettingList = memo(function NettingList({
   filter,
   query,
   busy,
+  loading = false,
   onPay,
   onDetail,
   onOrder,
@@ -122,47 +141,61 @@ export const NettingList = memo(function NettingList({
   filter: string;
   query: string;
   busy: boolean;
+  loading?: boolean;
   onPay: (value: NetBalance) => void;
   onDetail: (value: NetBalance | NetPayment) => void;
   onOrder: (id: number) => void;
   onLegacyPaid: (order: Order) => void;
 }) {
   const q = query.trim().toLowerCase();
-  const matches = (text: string) => !q || text.toLowerCase().includes(q);
   const allPairs = adminView && me.role === "admin";
-  const participant = (b: NetBalance) => b.user_a === me.id || b.user_b === me.id;
-  const pending =
-    filter === "all" || filter === "pending"
-      ? balances.filter(
-          (b) =>
-            (allPairs ||
-              (participant(b) && (b.payer_id === me.id || b.amount_fen === 0))) &&
-            matches(`${b.name_a} ${b.name_b}`),
-        )
-      : [];
-  const history =
-    filter === "all" || filter === "paid"
-      ? payments.filter(
-          (b) =>
-            (allPairs || participant(b)) &&
-            matches(`${b.name_a} ${b.name_b} ${b.id}`),
-        )
-      : [];
-  const legacy = orders.filter(
-    (o) =>
-      (allPairs || o.payer_id === me.id) &&
-      !o.netting_payment_id &&
-      o.status !== "pending" &&
-      (filter === "all" || filter === o.status) &&
-      matches(`${o.account_name} ${o.payer_name} ${o.creditor_name} ${o.id}`),
-  );
-  const raw = adminView
-    ? orders.filter(
+  const { pending, history, legacy, raw } = useMemo(() => {
+    const matches = (text: string) => !q || text.toLowerCase().includes(q);
+    const participant = (b: NetBalance) =>
+      b.user_a === me.id || b.user_b === me.id;
+    return {
+      pending:
+        filter === "all" || filter === "pending"
+          ? balances.filter(
+              (b) =>
+                (allPairs ||
+                  (participant(b) &&
+                    (b.payer_id === me.id || b.amount_fen === 0))) &&
+                matches(`${b.name_a} ${b.name_b}`),
+            )
+          : [],
+      history:
+        filter === "all" || filter === "paid"
+          ? payments.filter(
+              (b) =>
+                (allPairs || participant(b)) &&
+                matches(`${b.name_a} ${b.name_b} ${b.id}`),
+            )
+          : [],
+      legacy: orders.filter(
         (o) =>
+          (allPairs || o.payer_id === me.id) &&
+          !o.netting_payment_id &&
+          o.status !== "pending" &&
           (filter === "all" || filter === o.status) &&
           matches(`${o.account_name} ${o.payer_name} ${o.creditor_name} ${o.id}`),
-      )
-    : [];
+      ),
+      raw: adminView
+        ? orders.filter(
+            (o) =>
+              (filter === "all" || filter === o.status) &&
+              matches(
+                `${o.account_name} ${o.payer_name} ${o.creditor_name} ${o.id}`,
+              ),
+          )
+        : [],
+    };
+  }, [balances, payments, orders, q, filter, allPairs, adminView, me.id]);
+
+  if (loading && !balances.length && !payments.length && !orders.length) {
+    return <SkeletonCards count={2} />;
+  }
+
   return (
     <div className="bill-list">
       {pending.map((b) => (

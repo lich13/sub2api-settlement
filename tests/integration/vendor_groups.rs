@@ -1,10 +1,13 @@
-mod support;
+use crate::support;
 
 use serde_json::{Value, json};
 use settlement::{error::Result, input as input_contract, service::Prepared, store};
-use support::legacy::{
-    END, Harness, START, admin, assert_error, cycle_for_account, cycle_row, mutate, payer,
-    vendor_period_row,
+use support::{
+    legacy::{
+        END, Harness, START, admin, assert_error, cycle_for_account, cycle_row, mutate, payer,
+        vendor_period_row,
+    },
+    vendor::{bill_csv, period_from_vendor, settle_group},
 };
 
 async fn create_group(harness: &Harness, account_ids: &[i64], key: &str) -> Value {
@@ -25,101 +28,10 @@ async fn create_group(harness: &Harness, account_ids: &[i64], key: &str) -> Valu
     .expect("create account group")
 }
 
-fn period_from_vendor(vendor: &Value) -> Value {
-    vendor
-        .get("period")
-        .cloned()
-        .unwrap_or_else(|| panic!("create-vendor must return period: {vendor}"))
-}
-
-fn bill_csv() -> String {
-    concat!(
-        "Time,Billed Cost,Model,Input Tokens,Output Tokens,Cache Read Tokens,Cache Creation Tokens,Request ID\n",
-        "2025-01-01T00:00:00+00:00,1.00,fixture-model,10,20,0,0,fixture-1\n",
-        "2025-01-10T00:00:00+00:00,3.00,fixture-model,10,20,0,0,fixture-2\n",
-        "2025-01-05T00:00:00+00:00,2.00,fixture-model,10,20,0,0,fixture-6\n"
-    )
-    .to_owned()
-}
-
 async fn confirm_vendor_bill(harness: &Harness, period: &Value) {
-    let preview = harness
-        .app
-        .service
-        .vendor_bill_preview(
-            &admin(),
-            period["id"].as_i64().unwrap(),
-            &json!({
-                "version":period["version"],
-                "end":END,
-                "allocation_mode":"proportional",
-                "file_name":"fixture-vendor.csv",
-                "csv":bill_csv()
-            }),
-        )
-        .await
-        .expect("preview group bill");
-    let prepared = harness
-        .app
-        .service
-        .prepare_vendor_bill(
-            &admin(),
-            period["id"].as_i64().unwrap(),
-            &json!({"preview_id":preview["id"]}),
-        )
-        .await
-        .expect("prepare group bill");
-    harness
-        .app
-        .service
-        .mutate(
-            &admin(),
-            &format!("vendor-bill-confirm-key-{}", period["id"].as_i64().unwrap()),
-            &format!("vendor-bill-confirm:{}", period["id"].as_i64().unwrap()),
-            &json!({
-                "preview_id":preview["id"],
-                "version":period["version"],
-            }),
-            Prepared {
-                vendor_bill: Some(prepared),
-                ..Prepared::default()
-            },
-            None,
-        )
+    support::vendor::confirm_vendor_bill(harness, period, bill_csv())
         .await
         .expect("confirm group bill");
-}
-
-async fn settle_group(
-    harness: &Harness,
-    cycle_ids: &[i64],
-    renewals: Value,
-    key: &str,
-) -> Result<Value> {
-    let preview = harness
-        .app
-        .service
-        .preview(
-            &admin(),
-            &json!({"ids":cycle_ids,"expense_ids":[],"end":END}),
-        )
-        .await?;
-    let payload = json!({
-        "preview_id":preview["id"],
-        "renewals":[],
-        "delete_cycle_ids":[],
-        "vendor_renewals":renewals
-    });
-    let prepared = harness
-        .app
-        .service
-        .prepare_settlement(&admin(), &payload)
-        .await?;
-    harness
-        .app
-        .service
-        .mutate(&admin(), key, "settle", &payload, prepared, None)
-        .await
 }
 
 async fn settle_group_with_deletes(

@@ -6,13 +6,13 @@ use settlement::{billing, json as compat_json, money, time};
 
 fn fixture(name: &str) -> Value {
     let text = match name {
-        "money" => include_str!("golden/money.json"),
-        "instant" => include_str!("golden/instant.json"),
-        "csv" => include_str!("golden/csv.json"),
-        "reconcile" => include_str!("golden/reconcile.json"),
-        "serialization" => include_str!("golden/serialization.json"),
-        "netting" => include_str!("golden/netting.json"),
-        "fernet" => include_str!("golden/fernet.json"),
+        "money" => include_str!("../golden/money.json"),
+        "instant" => include_str!("../golden/instant.json"),
+        "csv" => include_str!("../golden/csv.json"),
+        "reconcile" => include_str!("../golden/reconcile.json"),
+        "serialization" => include_str!("../golden/serialization.json"),
+        "netting" => include_str!("../golden/netting.json"),
+        "fernet" => include_str!("../golden/fernet.json"),
         other => panic!("Unknown golden fixture {other}"),
     };
     serde_json::from_str(text).expect("Valid golden fixture JSON")

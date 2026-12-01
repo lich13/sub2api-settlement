@@ -38,10 +38,6 @@ updates:
       react:
         applies-to: version-updates
         patterns: ['react', 'react-dom', '@types/react', '@types/react-dom']
-      frontend-runtime:
-        applies-to: version-updates
-        dependency-type: production
-        exclude-patterns: ['react', 'react-dom']
       frontend-tooling:
         applies-to: version-updates
         dependency-type: development

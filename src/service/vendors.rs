@@ -13,12 +13,34 @@ impl Service {
         snaps: &Value,
         data: &Value,
     ) -> Result<Vec<Value>> {
+        let pids: Vec<i64> = array(snaps)
+            .iter()
+            .filter_map(|s| s["cycle"]["vendor_period_id"].as_i64())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let period_rows: BTreeMap<i64, Value> = if pids.is_empty() {
+            BTreeMap::new()
+        } else {
+            all(
+                db,
+                "SELECT * FROM vendor_periods WHERE id IN (SELECT value FROM json_each(?))",
+                &[Value::String(dumps(&pids))],
+            )
+            .await?
+            .into_iter()
+            .map(|p| (int(&p, "id"), p))
+            .collect()
+        };
         let mut periods = BTreeMap::new();
         for snap in array(snaps) {
             let Some(pid) = snap["cycle"]["vendor_period_id"].as_i64() else {
                 continue;
             };
-            let mut p = one(db, "SELECT * FROM vendor_periods WHERE id=?", &[json!(pid)]).await?;
+            let mut p = period_rows
+                .get(&pid)
+                .cloned()
+                .ok_or_else(|| Error::new(404, "记录不存在"))?;
             let has_bill = !p["bill_import_id"].is_null() || !p["manual_basis_id"].is_null();
             if p["status"] != "open"
                 || p["version"] != snap["vendor_period"]["version"]
@@ -204,48 +226,95 @@ impl Service {
                 &[json!(vid)],
             )
             .await?;
-            for c in &members {
-                let aid = int(c, "account_id");
-                let account = one(
+            let member_aids: Vec<i64> = members
+                .iter()
+                .map(|c| int(c, "account_id"))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let aids_json = dumps(&member_aids);
+            let accounts_map: BTreeMap<i64, Value> = if member_aids.is_empty() {
+                BTreeMap::new()
+            } else {
+                all(
                     db,
-                    "SELECT name,deleted,root_id,created_at FROM accounts WHERE id=?",
-                    &[json!(aid)],
-                )
-                .await?;
-                if flag(&account, "deleted") || int(&account, "root_id") != aid {
-                    continue;
-                }
-                let replaced_or_deleted = optional(
-                    db,
-                    "SELECT 1 FROM settlements s JOIN account_deletions d ON d.settlement_id=s.id WHERE s.cycle_id=? AND (d.status='done' OR d.account_created_at!=?) LIMIT 1",
-                    &[c["id"].clone(), account["created_at"].clone()],
+                    "SELECT id,name,deleted,root_id,created_at FROM accounts WHERE id IN (SELECT value FROM json_each(?))",
+                    &[Value::String(aids_json.clone())],
                 )
                 .await?
-                .is_some();
+                .into_iter()
+                .map(|a| (int(&a, "id"), a))
+                .collect()
+            };
+            let existing_profiles: BTreeSet<i64> = if member_aids.is_empty() {
+                BTreeSet::new()
+            } else {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT account_id FROM profiles WHERE account_id IN (SELECT value FROM json_each(?))",
+                )
+                .bind(&aids_json)
+                .fetch_all(&mut *db)
+                .await?
+                .into_iter()
+                .collect()
+            };
+            let deleting_accounts: BTreeSet<i64> = if member_aids.is_empty() {
+                BTreeSet::new()
+            } else {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT account_id FROM account_deletions WHERE account_id IN (SELECT value FROM json_each(?)) AND status IN ('queued','running','verify')",
+                )
+                .bind(&aids_json)
+                .fetch_all(&mut *db)
+                .await?
+                .into_iter()
+                .collect()
+            };
+            let open_cycles: Vec<(i64, i64)> = if member_aids.is_empty() {
+                Vec::new()
+            } else {
+                sqlx::query_as::<_, (i64, i64)>(
+                    "SELECT account_id,id FROM cycles WHERE account_id IN (SELECT value FROM json_each(?)) AND status='open'",
+                )
+                .bind(&aids_json)
+                .fetch_all(&mut *db)
+                .await?
+            };
+            let member_cids: Vec<i64> = members.iter().map(|c| int(c, "id")).collect();
+            let cycle_deletions: Vec<(i64, String, Option<String>)> = if member_cids.is_empty() {
+                Vec::new()
+            } else {
+                sqlx::query_as::<_, (i64, String, Option<String>)>(
+                    "SELECT s.cycle_id,d.status,d.account_created_at FROM settlements s JOIN account_deletions d ON d.settlement_id=s.id WHERE s.cycle_id IN (SELECT value FROM json_each(?))",
+                )
+                .bind(dumps(&member_cids))
+                .fetch_all(&mut *db)
+                .await?
+            };
+            let mut inserted_profiles = BTreeSet::new();
+            for c in &members {
+                let cid = int(c, "id");
+                let aid = int(c, "account_id");
+                let account = accounts_map
+                    .get(&aid)
+                    .ok_or_else(|| Error::new(404, "记录不存在"))?;
+                if flag(account, "deleted") || int(account, "root_id") != aid {
+                    continue;
+                }
+                let created_at = text(account, "created_at");
+                let replaced_or_deleted = cycle_deletions.iter().any(|(dcid, st, d_created)| {
+                    *dcid == cid
+                        && (st == "done" || d_created.as_deref().is_some_and(|dc| dc != created_at))
+                });
                 if replaced_or_deleted {
                     continue;
                 }
-                let has_profile = optional(
-                    db,
-                    "SELECT 1 FROM profiles WHERE account_id=?",
-                    &[json!(aid)],
-                )
-                .await?
-                .is_some();
-                let has_other_cycle = optional(
-                    db,
-                    "SELECT 1 FROM cycles WHERE account_id=? AND status='open' AND id!=?",
-                    &[json!(aid), c["id"].clone()],
-                )
-                .await?
-                .is_some();
-                let deleting = optional(
-                    db,
-                    "SELECT 1 FROM account_deletions WHERE account_id=? AND status IN ('queued','running','verify')",
-                    &[json!(aid)],
-                )
-                .await?
-                .is_some();
+                let has_profile =
+                    existing_profiles.contains(&aid) || inserted_profiles.contains(&aid);
+                let has_other_cycle = open_cycles
+                    .iter()
+                    .any(|(oaid, ocid)| *oaid == aid && *ocid != cid);
+                let deleting = deleting_accounts.contains(&aid);
                 if !has_profile && !has_other_cycle && !deleting {
                     exec(
                         db,
@@ -253,6 +322,7 @@ impl Service {
                         &[json!(aid), account["name"].clone(), json!(vid)],
                     )
                     .await?;
+                    inserted_profiles.insert(aid);
                 }
             }
         }
@@ -279,41 +349,87 @@ impl Service {
         Ok(())
     }
     pub async fn vendors(&self, actor: &Value) -> Result<Value> {
-        let state = self.inventory.refresh(false).await;
+        self.vendors_view(actor, false).await
+    }
+    pub async fn vendors_summary(&self, actor: &Value) -> Result<Value> {
+        self.vendors_view(actor, true).await
+    }
+    async fn vendors_view(&self, actor: &Value, slim: bool) -> Result<Value> {
+        let (state, _) = self.inventory.snapshot_for_read().await;
         let mut db = self.store.read().await?;
+        Self::load_vendors(&mut db, actor, &state, slim).await
+    }
+    pub(super) async fn vendors_for_bootstrap(
+        db: &mut Db,
+        actor: &Value,
+        state: &Value,
+    ) -> Result<Value> {
+        Self::load_vendors(db, actor, state, true).await
+    }
+    async fn load_vendors(db: &mut Db, actor: &Value, state: &Value, slim: bool) -> Result<Value> {
         let mut vendors = all(
-            &mut db,
+            db,
             "SELECT v.*,u.name AS creditor_name FROM vendors v LEFT JOIN users u ON u.id=v.creditor_id ORDER BY v.id",
             &[],
         )
         .await?;
         if !vendors.is_empty() {
             let is_admin = text(actor, "role") == "admin";
-            let all_periods = all(
-                &mut db,
-                "SELECT p.*,u.name AS creditor_name FROM vendor_periods p LEFT JOIN users u ON u.id=p.creditor_id ORDER BY p.id DESC",
-                &[],
-            )
-            .await?;
+            let all_periods = if slim {
+                all(
+                    db,
+                    "SELECT p.*,u.name AS creditor_name FROM vendor_periods p LEFT JOIN users u ON u.id=p.creditor_id WHERE p.status='open' OR p.id IN (SELECT MAX(id) FROM vendor_periods GROUP BY vendor_id) ORDER BY p.id DESC",
+                    &[],
+                )
+                .await?
+            } else {
+                all(
+                    db,
+                    "SELECT p.*,u.name AS creditor_name FROM vendor_periods p LEFT JOIN users u ON u.id=p.creditor_id ORDER BY p.id DESC",
+                    &[],
+                )
+                .await?
+            };
             let mut period_members = BTreeMap::<i64, Vec<Value>>::new();
-            for m in all(
-                &mut db,
-                "SELECT c.*,a.name AS current_name,a.deleted AS account_deleted FROM cycles c JOIN accounts a ON a.id=c.account_id WHERE c.vendor_period_id IS NOT NULL ORDER BY c.account_id",
-                &[],
-            )
-            .await?
-            {
+            let member_rows = if slim {
+                let pids: Vec<i64> = all_periods.iter().map(|p| int(p, "id")).collect();
+                if pids.is_empty() {
+                    Vec::new()
+                } else {
+                    all(
+                        db,
+                        "SELECT c.*,a.name AS current_name,a.deleted AS account_deleted FROM cycles c JOIN accounts a ON a.id=c.account_id WHERE c.vendor_period_id IN (SELECT value FROM json_each(?)) ORDER BY c.account_id",
+                        &[Value::String(dumps(&pids))],
+                    )
+                    .await?
+                }
+            } else {
+                all(
+                    db,
+                    "SELECT c.*,a.name AS current_name,a.deleted AS account_deleted FROM cycles c JOIN accounts a ON a.id=c.account_id WHERE c.vendor_period_id IS NOT NULL ORDER BY c.account_id",
+                    &[],
+                )
+                .await?
+            };
+            for m in member_rows {
                 period_members
                     .entry(int(&m, "vendor_period_id"))
                     .or_default()
                     .push(m);
             }
-            let manual_configs =
-                if is_admin && all_periods.iter().any(|p| !p["manual_basis_id"].is_null()) {
-                    all(
-                    &mut db,
-                    "SELECT id,config FROM manual_bill_bases WHERE vendor_period_id IS NOT NULL",
-                    &[],
+            let manual_ids: Vec<i64> = if is_admin {
+                all_periods
+                    .iter()
+                    .filter_map(|p| p["manual_basis_id"].as_i64())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let manual_configs = if !manual_ids.is_empty() {
+                all(
+                    db,
+                    "SELECT id,config FROM manual_bill_bases WHERE id IN (SELECT value FROM json_each(?))",
+                    &[Value::String(dumps(&manual_ids))],
                 )
                 .await?
                 .into_iter()
@@ -324,14 +440,21 @@ impl Service {
                     ))
                 })
                 .collect::<Result<BTreeMap<_, _>>>()?
-                } else {
-                    BTreeMap::new()
-                };
+            } else {
+                BTreeMap::new()
+            };
             let mut periods_by_vendor = BTreeMap::<i64, Vec<Value>>::new();
             for mut p in all_periods {
                 let pid = int(&p, "id");
                 // Only public cycle metadata is returned here; raw bill rows stay in admin-only endpoints.
-                p["members"] = json!(period_members.remove(&pid).unwrap_or_default());
+                let mut members = period_members.remove(&pid).unwrap_or_default();
+                if p["status"] == "open" {
+                    let authoritative_bill_end = p["bill_end"].clone();
+                    for m in &mut members {
+                        m["bill_end"] = authoritative_bill_end.clone();
+                    }
+                }
+                p["members"] = json!(members);
                 if is_admin && let Some(mid) = p["manual_basis_id"].as_i64() {
                     p["manual_basis"] = manual_configs.get(&mid).cloned().unwrap_or(Value::Null);
                 }
@@ -345,7 +468,7 @@ impl Service {
             }
             let mut current_by_vendor = BTreeMap::<i64, Vec<Value>>::new();
             for mut m in all(
-                &mut db,
+                db,
                 "SELECT p.vendor_id,a.id AS account_id,a.name,a.deleted AS account_deleted,p.version AS profile_version, EXISTS(SELECT 1 FROM account_deletions d JOIN cycles c ON c.settlement_id=d.settlement_id WHERE d.account_id=p.account_id AND d.status!='cancelled' AND c.vendor_id=p.vendor_id) AS renewal_excluded FROM profiles p JOIN accounts a ON a.id=p.account_id WHERE p.vendor_id IS NOT NULL ORDER BY a.id",
                 &[],
             )
@@ -432,6 +555,12 @@ impl Service {
     }
     pub async fn invalidate_vendor(db: &mut Db, period: i64) -> Result<()> {
         exec(db,"UPDATE vendor_periods SET bill_digest=NULL,bill_end=NULL,bill_difference_confirmed=0,version=version+1 WHERE id=?",&[json!(period)]).await?;
+        exec(
+            db,
+            "UPDATE cycles SET cost_fen=0,bill_end=NULL WHERE vendor_period_id=?",
+            &[json!(period)],
+        )
+        .await?;
         exec(
             db,
             "DELETE FROM vendor_bill_previews WHERE vendor_period_id=?",
@@ -603,25 +732,38 @@ impl Service {
             .iter()
             .filter_map(Value::as_i64)
             .collect::<BTreeSet<_>>();
-        let mut seen = BTreeSet::new();
-        for id in ids {
-            let c = one(
-                db,
-                "SELECT vendor_period_id FROM cycles WHERE id=?",
-                std::slice::from_ref(id),
-            )
-            .await?;
-            let pid = int(&c, "vendor_period_id");
-            if pid == 0 || !seen.insert(pid) {
-                continue;
-            }
-            for m in Self::vendor_members(db, pid).await? {
-                if !selected.contains(&int(&m, "id")) {
-                    return Err(Error::conflict(
-                        "账号组周期必须包含全部成员，请刷新并整组结算",
-                    ));
-                }
-            }
+        if selected.is_empty() {
+            return Ok(());
+        }
+        let id_vec: Vec<i64> = selected.iter().copied().collect();
+        let cycles = all(
+            db,
+            "SELECT id,vendor_period_id FROM cycles WHERE id IN (SELECT value FROM json_each(?))",
+            &[Value::String(dumps(&id_vec))],
+        )
+        .await?;
+        if cycles.len() != selected.len() {
+            return Err(Error::new(404, "记录不存在"));
+        }
+        let pids: Vec<i64> = cycles
+            .iter()
+            .filter_map(|c| c["vendor_period_id"].as_i64().filter(|p| *p != 0))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if pids.is_empty() {
+            return Ok(());
+        }
+        let member_ids = sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM cycles WHERE vendor_period_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(dumps(&pids))
+        .fetch_all(&mut *db)
+        .await?;
+        if member_ids.iter().any(|mid| !selected.contains(mid)) {
+            return Err(Error::conflict(
+                "账号组周期必须包含全部成员，请刷新并整组结算",
+            ));
         }
         Ok(())
     }

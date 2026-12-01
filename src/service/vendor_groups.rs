@@ -213,12 +213,26 @@ impl Service {
             .collect::<BTreeSet<_>>();
         let mut eligible = Vec::new();
         for a in Self::current_vendor_members(db, int(p, "vendor_id")).await? {
-            if flag(&a, "account_deleted") || excluded.contains(&int(&a, "account_id")) {
+            if flag(&a, "account_deleted")
+                || flag(&a, "renewal_excluded")
+                || excluded.contains(&int(&a, "account_id"))
+            {
                 continue;
             }
-            if optional(db,"SELECT id FROM account_deletions WHERE account_id=? AND status!='cancelled' AND settlement_id IN (SELECT settlement_id FROM cycles WHERE vendor_id=?)",&[a["account_id"].clone(),p["vendor_id"].clone()]).await?.is_some(){continue;}
-            Self::assert_not_deleting(db, int(&a, "account_id")).await?;
             eligible.push(a);
+        }
+        if !eligible.is_empty() {
+            let aids: Vec<i64> = eligible.iter().map(|a| int(a, "account_id")).collect();
+            if optional(
+                db,
+                "SELECT 1 AS found FROM account_deletions WHERE account_id IN (SELECT value FROM json_each(?)) AND status IN ('queued','running','verify') LIMIT 1",
+                &[Value::String(dumps(&aids))],
+            )
+            .await?
+            .is_some()
+            {
+                return Err(Error::conflict("账号删除处理中，请等待核验完成"));
+            }
         }
         if eligible.is_empty() {
             return Err(Error::conflict("没有可续费成员，请取消续费"));

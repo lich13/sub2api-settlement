@@ -29,7 +29,7 @@ pub fn stranger() -> Value {
 }
 
 pub fn fixture_data() -> Value {
-    serde_json::from_str(include_str!("../compat/source.json"))
+    serde_json::from_str(include_str!("../../compat/source.json"))
         .expect("tests/compat/source.json is valid JSON")
 }
 

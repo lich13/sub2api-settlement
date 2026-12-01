@@ -1,5 +1,28 @@
 # 更新日志
 
+## v0.15.0 · 2026-12-01
+
+### 首屏提速与网络传输减负
+
+- 聚合首屏引导端点 `GET /settlement/api/v1/bootstrap`：将首屏启动的 `/me`、`/overview`、精简 `/vendors` 与 `/accounts/state` 合并为单跳请求（1 次实时上游 `/api/v1/auth/me` + 1 次内存库存快照 + 1 次 SQLite 读事务），原有各端点完全兼容保留；`/catalog` 延后至首屏后空闲预取并移除工具栏按钮禁用锁，`/expenses` 与完整 `/vendors` 按需加载。
+- 严格 0ms-TTL 在途鉴权合并与全链路压缩：`App::validate` 对并发在途相同会话令牌做 single-flight 合并（结束即删，不做任何完成态 TTL 缓存）；前端构建使用 Node 内置 `zlib` 预生成 `.br` / `.gz` 静态资源产物并启用 `ServeDir::precompressed_br().precompressed_gzip()`，动态 JSON 接口挂载快速 gzip 压缩（≥ 512 字节）；前端将所有弹窗与次级页签拆分为 `React.lazy` 按需分包，首屏核心脚本与网络传输大幅缩减。
+- 有界概览中间态缓存与库存读写分离：为 `/overview`、`/bootstrap` 接入有界 `OverviewCalcCache`（含并发冷请求在途 single-flight 合并与前后时间窗校验）复用消费权重、计数与账单对账中间结果（每次按当次 `end` 实时重算覆盖缺口与展示字段）；将 `Inventory` 读链路与 5 秒后台刷新解耦消除 4s/5s 刷新错配。
+
+### 精确数学引擎、同步减写与服务端加固
+
+- 精确整数数学引擎：升级 `Decimal` 为 `i128 / BigInt` 混合表示与 `POW10_I128` 快路径，以精确整数运算替换全仓 `BigRational` 分摊、倍率、分币与补计路径并移除 `num-rational` 依赖；修复 `round_in_place` `99..95` 进位超精度与负数舍入错误；账号组流式概览汇总保持逐笔精确累加。
+- 账单对账、同步与 SQLite 热路径优化：账单匹配改用单元素枚举索引、延迟构建回退索引、签名预过滤与 `include_detail_rows` 按需构造，非预览手动补计改为流式摘要；`confirm_bill` / `confirm_vendor_bill` 使用 `RawValue` 透传预览明细；全量同步 `stage()` 统一在读连接做差量过滤并停止读写 `rust_sync_changed`，消除无变更启动写放大，恢复稳态定期清理过期会话与预览记录并推进 `last_incremental`；增补 9 条热路径二级／部分索引，配置有界 SQLite `cache_size`（经并发冷压测峰值 RSS 校准，保持 4 读连接且禁用每连接 `mmap_size` 膨胀）与启动／对账后 `PRAGMA optimize`，修复 `Reminders::tick` 空闲写事务与 `audit_csv` 流式写出。
+- 领域与 HTTP 安全修复：修复 `Inventory::refresh` 事务自动回滚、`invalidate_vendor` 清空成员 `bill_end`／`cost_fen` 并统一概览／历史／明细账期权威值、`upgrade_paid` 同微秒起点边界、`transition` 同步更新 `batches.status='paid'`、`'queued'` 删除遇 `"unknown"` 探活保持排队及 `sync` 失败不推进 `sync_lock`；加固 HTTP/2 多 `Cookie` 头解析、空 Cookie 短路 401、已过期 JWT 拒绝、405 优先于尾斜杠 307、GET 跳过请求体、非 CSV 写请求 1 MiB 限制与 O(1) UTF-8 字节长度 CSV 校验。
+
+### 前端全面重构、缺陷修复与视觉精修
+
+- 模块化拆分与 9 项前端缺陷修复：拆分 `Forms.tsx` / `Vendors.tsx` / `main.tsx` 为独立功能模块，移除死属性 `renewByDefault`、`useAutoPreview.onResult` 与 `dangerouslySetInnerHTML` 图标注入；修复 CJK 输入法 `keyCode === 229` 拦截 Bug、表单初始基线轮询污染 `dirty`、`ExpenseForm` 非法比例 `"NaN%"`、跨作用域切页数据串显、`/audit?&before=` 分页参数、假异步 `useAutoPreview.refresh()`、双击重交 `busyRef`、`/inbox/read` 失败回滚、`useAccountState` 首轮报错与过滤快照判等、`VendorManager` 实时版本派生、`VendorBillPanel` 切期重置、历史垫付人兜底与 `CycleForm` 空日期。
+- WCAG AA 对比度与交互打磨：升级浅色模式对比度至 ≥ 4.5:1（含不透明占位文字）并合并深色变量，统一 4px 间距网格、圆角与等宽字体分工；顶栏收敛至 60px 且超宽屏全幅铺底，新增骨架屏、分摊卡 `aria-busy` 柔暗态、余额条待付款／待收款快捷跳转、`管理 → 周期` 搜索与状态筛选、批量结算弹窗紧凑合计行，修复原始订单网格占栏与复选框热区。
+
+### 兼容性
+
+- 完整保留 SQLite Schema 9（`LATEST = 9`）与迁移 1–9 校验和、最大余数分摊算法、账务摘要字段顺序与全部固定向量（`tests/golden/`）、实时上游会话校验、CSRF／幂等键及历史账单／补计／删除范围记录兼容。
+
 ## v0.14.0 · 2026-11-29
 
 ### 结算与删除闭环解阻

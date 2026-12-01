@@ -148,28 +148,15 @@ pub async fn change(
 }
 
 impl App {
-    pub async fn deletion_list(&self, actor: &Value, ids: Option<&[i64]>) -> Result<Value> {
+    pub async fn deletion_list(&self, actor: &Value) -> Result<Value> {
         admin(actor)?;
         let mut db = self.service.store.conn().await?;
-        let rows = if let Some(ids) = ids {
-            if ids.is_empty() {
-                Vec::new()
-            } else {
-                all(
-                    &mut db,
-                    "SELECT * FROM account_deletions WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id DESC",
-                    &[Value::String(dumps(&ids))],
-                )
-                .await?
-            }
-        } else {
-            all(
-                &mut db,
-                "SELECT * FROM account_deletions ORDER BY id DESC",
-                &[],
-            )
-            .await?
-        };
+        let rows = all(
+            &mut db,
+            "SELECT * FROM account_deletions ORDER BY id DESC",
+            &[],
+        )
+        .await?;
         Ok(json!({"items": rows.into_iter().map(public_job).collect::<Vec<_>>()}))
     }
 
@@ -384,12 +371,10 @@ impl App {
                     .await;
             }
             "unknown" => {
-                if job["status"] == "verify" {
-                    return Ok(());
-                }
-                return self
-                    .settle_deletion_state(&job, &["queued"], "verify", Some("删除状态暂不可核验"))
-                    .await;
+                // Keep queued jobs queued when the source DB is transiently unreachable:
+                // moving queued -> verify would falsely fail them once the source recovers
+                // and would block settlement voiding in the meantime.
+                return Ok(());
             }
             "changed" => {
                 return self
@@ -601,6 +586,7 @@ impl App {
                 Err(err) => {
                     if err.status >= 500 {
                         last_reason = "登录校验暂不可用，请稍后重试删除";
+                        break;
                     }
                     continue;
                 }

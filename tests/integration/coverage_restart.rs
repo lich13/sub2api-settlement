@@ -33,7 +33,7 @@ fn payer() -> Value {
 }
 
 fn base_source() -> Value {
-    serde_json::from_str(include_str!("compat/source.json")).unwrap()
+    serde_json::from_str(include_str!("../compat/source.json")).unwrap()
 }
 
 fn source_without_usage(removed_ids: &[i64], cleanups: Value) -> Value {
@@ -173,7 +173,7 @@ async fn persisted_coverage_gap_blocks_cycle_before_and_after_restart_sync() {
     std::fs::write(
         &fixture,
         serde_json::to_vec(
-            &serde_json::from_str::<Value>(include_str!("compat/source.json")).unwrap(),
+            &serde_json::from_str::<Value>(include_str!("../compat/source.json")).unwrap(),
         )
         .unwrap(),
     )

@@ -277,7 +277,7 @@ async fn sync_rebuilds_partial_durable_stage_before_publishing_source_rows() {
     usage.last_mut().unwrap()["amount"] = json!("invalid-fixture-amount");
     write_source(&fixture, usage.clone());
     assert!(app.service.sync(true).await.is_err());
-    assert_eq!(count_rows(&app, "rust_sync_stage").await, 2048);
+    assert_eq!(count_rows(&app, "rust_sync_stage").await, 2047);
     assert_eq!(count_rows(&app, "usage").await, 1);
 
     usage.last_mut().unwrap()["amount"] = json!("1.00");

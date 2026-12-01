@@ -171,31 +171,49 @@ function setupFetch(options: {
   overviewUpdates?: Array<Response | Promise<Response>>;
   initialCatalog?: Catalog;
   catalogUpdates?: Array<Response | Promise<Response>>;
+  initialVendors?: unknown[];
   cycleDetail?: unknown;
   previewCycle?: Cycle;
 } = {}) {
+  let bootstrapCalls = 0;
   let stateCalls = 0;
   let overviewCalls = 0;
   let catalogCalls = 0;
   const nextState = deferred<Response>();
+  const initialAccountState =
+    options.initialState ||
+    stateSnapshot([
+      { id: 1, name: "Removed account" },
+      { id: 2, name: "Active account" },
+    ]);
   const fetcher = vi.fn<typeof fetch>(async input => {
     const path = String(input);
+    if (path.endsWith("/bootstrap")) {
+      bootstrapCalls += 1;
+      return response({
+        me: options.currentActor || actor,
+        overview: options.initialOverview || overview,
+        vendors: { vendors: options.initialVendors || [] },
+        account_state: initialAccountState,
+      });
+    }
     if (path.endsWith("/me")) return response(options.currentActor || actor);
     if (path.endsWith("/accounts/state")) {
       stateCalls += 1;
-      if (stateCalls === 1) return response(options.initialState || stateSnapshot([{ id: 1, name: "Removed account" }, { id: 2, name: "Active account" }]));
-      return options.stateUpdates?.[stateCalls - 2] || nextState.promise;
+      return options.stateUpdates?.[stateCalls - 1] || nextState.promise;
     }
     if (path.endsWith("/overview")) {
       overviewCalls += 1;
-      return options.overviewUpdates?.[overviewCalls - 2] || response(options.initialOverview || overview);
+      return options.overviewUpdates?.[overviewCalls - 1] || response(options.initialOverview || overview);
     }
     if (path.endsWith("/catalog")) {
       catalogCalls += 1;
       return options.catalogUpdates?.[catalogCalls - 2] || response(options.initialCatalog || catalog);
     }
     if (path.endsWith("/inbox")) return response({ items: [], unread: 0 });
-    if (path.endsWith("/vendors")) return response({ vendors: [] });
+    if (path.endsWith("/vendors") || path.endsWith("/vendors?view=summary")) {
+      return response({ vendors: options.initialVendors || [] });
+    }
     if (path.endsWith("/expenses")) return response({ expenses: [] });
     if (path.endsWith("/previews")) return response(settlementPreview(options.previewCycle));
     if (path.endsWith("/history")) return response({ cycles: [removedCycle, activeCycle] });
@@ -216,6 +234,7 @@ function setupFetch(options: {
   return {
     fetcher,
     nextState,
+    bootstrapCalls: () => bootstrapCalls,
     stateCalls: () => stateCalls,
     overviewCalls: () => overviewCalls,
     catalogCalls: () => catalogCalls,
@@ -291,7 +310,7 @@ async function removeAccount(setup: ReturnType<typeof setupFetch>) {
     document.dispatchEvent(new Event("visibilitychange"));
     await Promise.resolve();
   });
-  expect(setup.stateCalls()).toBe(2);
+  expect(setup.stateCalls()).toBe(1);
   await act(async () => {
     setup.nextState.resolve(response(stateSnapshot([{ id: 2, name: "Active account" }], "2026-10-02T00:00:00.000Z")));
     await Promise.resolve();
@@ -323,6 +342,7 @@ describe("App account visibility", () => {
 
     const row = rowFor("Removed unconfigured");
     await click(buttonIn(row, "配置"));
+    await flush();
     expect(dom.host!.textContent).toContain("配置账号");
 
     await removeAccount(setup);
@@ -523,7 +543,7 @@ describe("App account visibility", () => {
     await flush();
 
     expect(dom.host!.querySelector(".allocation-head strong")?.textContent).toBe("Paid Alpha renamed");
-    expect(setup.stateCalls()).toBe(2);
+    expect(setup.stateCalls()).toBe(1);
   });
 
   it("does not let an older overview response replace a newer account name", async () => {
@@ -577,7 +597,7 @@ describe("App account visibility", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
     await flush();
 
-    expect(setup.overviewCalls()).toBeGreaterThanOrEqual(2);
+    expect(setup.overviewCalls()).toBeGreaterThanOrEqual(1);
     expect(setup.catalogCalls()).toBeGreaterThanOrEqual(2);
     expect(rowFor("New account without profile")).toBeTruthy();
   });
@@ -651,6 +671,7 @@ describe("App account visibility", () => {
 
     await click(topButton("固定费用"));
     await click(topButton("新增固定费用"));
+    await flush();
     const dialog = dom.host!.querySelector<HTMLDialogElement>("dialog[open]")!;
     const participantChecks = Array.from(
       dialog.querySelectorAll<HTMLInputElement>(".member-list input[type=checkbox]"),
@@ -664,12 +685,13 @@ describe("App account visibility", () => {
     expect(participantChecks.every((c) => c.checked)).toBe(true);
   });
 
-  it("displays fallback version before login, updates from /me, skips redundant polling on manage subtabs, and cancels stale detail requests on navigation or close", async () => {
+  it("displays fallback version before login, updates from /bootstrap, skips redundant polling on manage subtabs, and cancels stale detail requests on navigation or close", async () => {
     vi.useFakeTimers();
-    const meDeferred = deferred<Response>();
+    const bootstrapDeferred = deferred<Response>();
     const cycle1Deferred = deferred<Response>();
     const cycle2Deferred = deferred<Response>();
     const cycle3Deferred = deferred<Response>();
+    let bootstrapCalls = 0;
     let overviewCalls = 0;
     let catalogCalls = 0;
     let vendorCalls = 0;
@@ -679,7 +701,10 @@ describe("App account visibility", () => {
 
     const fetcher = vi.fn<typeof fetch>(async (input) => {
       const path = String(input);
-      if (path.endsWith("/me")) return meDeferred.promise;
+      if (path.endsWith("/bootstrap")) {
+        bootstrapCalls += 1;
+        return bootstrapDeferred.promise;
+      }
       if (path.endsWith("/accounts/state")) {
         return response({
           ...stateSnapshot([
@@ -701,7 +726,7 @@ describe("App account visibility", () => {
         catalogCalls += 1;
         return response(catalog);
       }
-      if (path.endsWith("/vendors")) {
+      if (path.endsWith("/vendors") || path.endsWith("/vendors?view=summary")) {
         vendorCalls += 1;
         return response({ vendors: [] });
       }
@@ -747,16 +772,30 @@ describe("App account visibility", () => {
     );
 
     await act(async () => {
-      meDeferred.resolve(response({ ...actor, version: "0.99.1" }));
+      bootstrapDeferred.resolve(
+        response({
+          me: { ...actor, version: "0.99.1" },
+          overview: { ...overview, sync_error: "消费同步异常" },
+          vendors: { vendors: [] },
+          account_state: {
+            ...stateSnapshot([
+              { id: 1, name: "Removed account" },
+              { id: 2, name: "Active account" },
+            ]),
+            error: "账号同步受阻",
+          },
+        }),
+      );
     });
     await flush();
 
     expect(dom.host!.querySelector(".app-version")?.textContent).toBe(
       "v0.99.1",
     );
-    expect(overviewCalls).toBe(1);
-    expect(catalogCalls).toBe(1);
-    expect(vendorCalls).toBe(1);
+    expect(bootstrapCalls).toBe(1);
+    expect(overviewCalls).toBe(0);
+    expect(catalogCalls).toBe(0);
+    expect(vendorCalls).toBe(0);
     expect(dom.host!.querySelectorAll('[role="alert"]').length).toBe(2);
 
     // Start an async cycle detail request, then navigate away before it resolves
@@ -769,9 +808,9 @@ describe("App account visibility", () => {
     // Switch to bills tab: overview updates, catalog and vendors are not re-fetched
     await click(topButton("我的账单"));
     await flush();
-    expect(overviewCalls).toBe(2);
-    expect(catalogCalls).toBe(1);
-    expect(vendorCalls).toBe(1);
+    expect(overviewCalls).toBe(1);
+    expect(catalogCalls).toBe(0);
+    expect(vendorCalls).toBe(0);
 
     // Stale detail from previous tab must not pop open after tab navigation
     await act(async () => {
@@ -790,6 +829,7 @@ describe("App account visibility", () => {
 
     // Switch to manage tab: top-level sync alerts are deduplicated while OperationStatus preserves both distinct errors
     await click(topButton("管理"));
+    await flush();
     await flush();
     expect(
       Array.from(dom.host!.querySelectorAll('[role="alert"]')).map((el) =>
@@ -814,6 +854,7 @@ describe("App account visibility", () => {
         }),
       );
     });
+    await flush();
     await flush();
     const openedDialog = dom.host!.querySelector<HTMLDialogElement>("dialog[open]")!;
     expect(openedDialog.textContent).toContain("周期明细");
@@ -865,6 +906,17 @@ describe("App account visibility", () => {
 
     const fetcher = vi.fn<typeof fetch>(async (input, init) => {
       const path = String(input);
+      if (path.endsWith("/bootstrap")) {
+        return response({
+          me: actor,
+          overview: {
+            ...overviewFor(accounts),
+            unread_count: inboxReadPosts > 0 ? 0 : 2,
+          },
+          vendors: { vendors: [] },
+          account_state: stateSnapshot(namesFor(accounts)),
+        });
+      }
       if (path.endsWith("/me")) return response(actor);
       if (path.endsWith("/accounts/state")) {
         return response(stateSnapshot(namesFor(accounts)));
@@ -880,7 +932,7 @@ describe("App account visibility", () => {
         catalogCalls += 1;
         return response(catalogFor(accounts));
       }
-      if (path.endsWith("/vendors")) {
+      if (path.endsWith("/vendors") || path.endsWith("/vendors?view=summary")) {
         vendorCalls += 1;
         return response({ vendors: [] });
       }
@@ -913,6 +965,12 @@ describe("App account visibility", () => {
 
     await renderApp();
     await flush();
+    // Let one-time idle /catalog prefetch finish before checking 10s poll behavior.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    await flush();
+    expect(catalogCalls).toBe(1);
 
     const paidRow = rowFor("Paid Alpha");
     const paidCheckbox = paidRow.querySelector<HTMLInputElement>(
@@ -1223,5 +1281,411 @@ describe("App account visibility", () => {
     const dialog = dom.host!.querySelector<HTMLElement>("dialog[open]")!;
     expect(dialog.textContent).toContain("主站已删除");
     expect(dialog.textContent).not.toContain("结算后续期");
+  });
+
+  it("prevents cross-scope order flashing when switching from 管理→全部订单 to 我的账单, reverts unread on /inbox/read error, supports balance-card jump and ManageCyclesTable search/status filter", async () => {
+    const mineOrdersDeferred = deferred<Response>();
+    const allOrder = {
+      ...historicalOrder,
+      id: 901,
+      payer_id: 99,
+      payer_name: "Other User Secret",
+      account_name: "Other User Cycle",
+    };
+    const mineOrder = {
+      ...historicalOrder,
+      id: 902,
+      payer_id: 9,
+      payer_name: "Admin",
+      account_name: "My Own Cycle",
+    };
+    const setup = setupFetch({
+      initialOverview: {
+        ...overview,
+        pending_fen: 1_200,
+        receivable_fen: 3_400,
+        unread_count: 3,
+      },
+    });
+    const baseImpl = setup.fetcher.getMockImplementation()!;
+    setup.fetcher.mockImplementation(async (input, init) => {
+      const path = String(input);
+      if (path.endsWith("/orders?scope=all")) return response({ orders: [allOrder] });
+      if (path.endsWith("/orders?scope=mine")) return mineOrdersDeferred.promise;
+      if (path.endsWith("/inbox")) return response({ items: [], unread: 3 });
+      if (path.endsWith("/inbox/read") && init?.method === "POST") {
+        return response({ detail: "mark read failed" }, 503);
+      }
+      return baseImpl(input, init);
+    });
+
+    await renderApp();
+    await flush();
+
+    // Clicking /inbox/read failure reverts unread count back to 3 and displays error.
+    const bell = dom.host!.querySelector<HTMLButtonElement>('button[aria-label="通知"]')!;
+    expect(bell.querySelector("span")?.textContent).toBe("3");
+    await click(bell);
+    await flush();
+    expect(bell.querySelector("span")?.textContent).toBe("3");
+    expect(dom.host!.textContent).toContain("mark read failed");
+    await click(dom.host!.querySelector<HTMLButtonElement>('dialog[open] button[aria-label="关闭"]')!);
+
+    // Clicking receivable balance card navigates straight to 收款 tab.
+    const receivableCard = Array.from(dom.host!.querySelectorAll<HTMLButtonElement>(".balance-card"))
+      .find((el) => el.textContent?.includes("待收款"))!;
+    await click(receivableCard);
+    await flush();
+    expect(dom.host!.querySelector('button[aria-current="page"]')?.textContent?.trim()).toBe("收款");
+
+    // Navigate to 管理 → 周期 and test search + status filter (UI 4b).
+    await click(topButton("管理"));
+    await flush();
+    expect(dom.host!.textContent).toContain("Removed account");
+    expect(dom.host!.textContent).toContain("Active account");
+    const cycleSearch = dom.host!.querySelector<HTMLInputElement>('input[aria-label="搜索"]')!;
+    setInputValue(cycleSearch, "Active");
+    expect(dom.host!.textContent).toContain("Active account");
+    expect(dom.host!.textContent).not.toContain("Removed account");
+    setInputValue(cycleSearch, "");
+
+    // Switch to 管理 → 全部订单 (loads scope="all"), then jump straight to 我的账单 while scope="mine" is still pending.
+    await click(topButton("全部订单"));
+    await flush();
+    const rawToggle = dom.host!.querySelector<HTMLElement>(".raw-orders summary");
+    if (rawToggle) await click(rawToggle);
+    expect(dom.host!.textContent).toContain("Other User Cycle");
+
+    await click(topButton("我的账单"));
+    await flush();
+    // Scope="all" orders MUST NOT flash under 我的账单 while scope="mine" is loading!
+    expect(dom.host!.textContent).not.toContain("Other User Cycle");
+    expect(dom.host!.textContent).not.toContain("Other User Secret");
+
+    await act(async () => {
+      mineOrdersDeferred.resolve(response({ orders: [mineOrder] }));
+      await Promise.resolve();
+    });
+    await flush();
+    const mineRawToggle = dom.host!.querySelector<HTMLElement>(".raw-orders summary");
+    if (mineRawToggle) await click(mineRawToggle);
+    expect(dom.host!.textContent).toContain("My Own Cycle");
+    expect(dom.host!.textContent).not.toContain("Other User Cycle");
+  });
+
+  it("polls /vendors?view=summary on the default accounts tab and loads full /vendors when opening VendorManager", async () => {
+    vi.useFakeTimers();
+    const memberCycle = cycle({
+      id: 301,
+      account_id: 2,
+      name: "Active account",
+      vendor_id: 15,
+      vendor_period_id: 1502,
+      vendor_period_name: "Pooled Provider",
+      vendor_period_version: 2,
+    });
+    const openPeriod = {
+      id: 1502,
+      vendor_id: 15,
+      name: "Pooled Provider",
+      cost_fen: 8_000,
+      creditor_id: 9,
+      creditor_name: "Admin",
+      start: "2026-10-01T00:00:00Z",
+      end: null,
+      bill_end: null,
+      start_confirmed: true,
+      version: 2,
+      status: "open",
+      members: [memberCycle],
+    };
+    const oldSettledPeriod = {
+      id: 1501,
+      vendor_id: 15,
+      name: "Pooled Provider",
+      cost_fen: 7_000,
+      creditor_id: 9,
+      creditor_name: "Admin",
+      start: "2026-09-01T00:00:00Z",
+      end: "2026-10-01T00:00:00Z",
+      bill_end: null,
+      start_confirmed: true,
+      version: 3,
+      status: "settled",
+      members: [cycle({ id: 300, account_id: 2, status: "settled", end: "2026-10-01T00:00:00Z" })],
+    };
+    const slimVendor = {
+      id: 15,
+      name: "Pooled Provider",
+      cost_fen: 8_000,
+      creditor_id: 9,
+      creditor_name: "Admin",
+      version: 2,
+      archived_at: null,
+      current_members: [{ account_id: 2, name: "Active account", account_deleted: false, profile_version: 1 }],
+      periods: [openPeriod],
+    };
+    const fullVendor = {
+      ...slimVendor,
+      periods: [openPeriod, oldSettledPeriod],
+    };
+
+    const vendorPaths: string[] = [];
+    const setup = setupFetch({
+      initialOverview: {
+        ...overview,
+        accounts: [account(removedCycle), account(memberCycle)],
+      },
+      initialVendors: [slimVendor],
+    });
+    const baseImpl = setup.fetcher.getMockImplementation()!;
+    setup.fetcher.mockImplementation(async (input, init) => {
+      const path = String(input);
+      if (path.endsWith("/vendors?view=summary")) {
+        vendorPaths.push("summary");
+        return response({ vendors: [slimVendor] });
+      }
+      if (path.endsWith("/vendors")) {
+        vendorPaths.push("full");
+        return response({ vendors: [fullVendor] });
+      }
+      return baseImpl(input, init);
+    });
+
+    await renderApp();
+    await flush();
+    expect(vendorPaths).toEqual([]);
+
+    // 10s background poll on default accounts tab MUST use /vendors?view=summary, not full /vendors.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    await flush();
+    expect(vendorPaths).toEqual(["summary"]);
+
+    // Opening VendorManager MUST still fetch full /vendors because summary kept vendorsFullLoaded=false.
+    await click(topButton("管理账号组"));
+    await flush();
+    expect(vendorPaths).toEqual(["summary", "full"]);
+    const dialog = dom.host!.querySelector<HTMLDialogElement>("dialog[open]")!;
+    expect(dialog.textContent).toContain("已结算");
+
+    // While VendorManager is open, a 10s poll fetches full /vendors (not summary).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    await flush();
+    expect(vendorPaths).toEqual(["summary", "full", "full"]);
+
+    // Closing VendorManager and running another 10s poll returns to summary and resets vendorsFullLoaded.
+    await click(dialog.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    await flush();
+    expect(vendorPaths).toEqual(["summary", "full", "full", "summary"]);
+
+    // Re-opening VendorManager fetches full /vendors again rather than showing truncated summary history.
+    await click(topButton("管理账号组"));
+    await flush();
+    expect(vendorPaths).toEqual(["summary", "full", "full", "summary", "full"]);
+
+    // Race check: close VendorManager (vendorsFullLoaded is still true), start a 10s summary poll,
+    // then reopen VendorManager BEFORE the summary poll resolves -> stale summary MUST NOT truncate full history.
+    const slowSummary = deferred<Response>();
+    const prevImpl = setup.fetcher.getMockImplementation()!;
+    setup.fetcher.mockImplementation(async (input, init) => {
+      if (String(input).endsWith("/vendors?view=summary")) {
+        vendorPaths.push("summary-deferred");
+        return slowSummary.promise;
+      }
+      return prevImpl(input, init);
+    });
+    const dialog2 = dom.host!.querySelector<HTMLDialogElement>("dialog[open]")!;
+    await click(dialog2.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(vendorPaths.at(-1)).toBe("summary-deferred");
+
+    // Reopen VendorManager while summary poll is still in flight.
+    await click(topButton("管理账号组"));
+    await flush();
+    const dialog3 = dom.host!.querySelector<HTMLDialogElement>("dialog[open]")!;
+    expect(dialog3.textContent).toContain("已结算");
+
+    // Resolve the slower summary poll: VendorManager MUST keep its full historical settled period!
+    await act(async () => {
+      slowSummary.resolve(response({ vendors: [slimVendor] }));
+      await Promise.resolve();
+    });
+    await flush();
+    expect(dialog3.textContent).toContain("已结算");
+  });
+
+  it("ignores stale /overview unread_count responses started before or during /inbox/read", async () => {
+    vi.useFakeTimers();
+    const overviewBeforeRead = deferred<Response>();
+    const overviewDuringRead = deferred<Response>();
+    const markRead1Deferred = deferred<Response>();
+    const markRead2Deferred = deferred<Response>();
+    let overviewCalls = 0;
+    let markReadCalls = 0;
+
+    const setup = setupFetch({
+      initialOverview: { ...overview, unread_count: 3 },
+    });
+    const baseImpl = setup.fetcher.getMockImplementation()!;
+    setup.fetcher.mockImplementation(async (input, init) => {
+      const path = String(input);
+      if (path.endsWith("/overview")) {
+        overviewCalls += 1;
+        if (overviewCalls === 1) return overviewBeforeRead.promise;
+        if (overviewCalls === 2) return response({ ...overview, unread_count: 2 });
+        if (overviewCalls === 3) return overviewDuringRead.promise;
+        return response({ ...overview, unread_count: 1 });
+      }
+      if (path.endsWith("/inbox")) {
+        return response({ items: [], unread: 3 });
+      }
+      if (path.endsWith("/inbox/read") && init?.method === "POST") {
+        markReadCalls += 1;
+        return markReadCalls === 1 ? markRead1Deferred.promise : markRead2Deferred.promise;
+      }
+      return baseImpl(input, init);
+    });
+
+    await renderApp();
+    await flush();
+    const bell = dom.host!.querySelector<HTMLButtonElement>('button[aria-label="通知"]')!;
+    expect(bell.querySelector("span")?.textContent).toBe("3");
+
+    // Case A: /overview #1 starts BEFORE markInboxAsRead runs, and remains the ONLY active refresh
+    // (no tab switch bumping refreshSequence), so ONLY unreadGeneration guards unread_count!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(overviewCalls).toBe(1);
+
+    // Open inbox -> triggers markInboxAsRead #1 -> badge clears to 0 while POST /inbox/read is in flight.
+    await click(bell);
+    expect(bell.querySelector("span")).toBeNull();
+
+    // Complete POST /inbox/read #1 FIRST (clears markingRead=false and bumps unreadGeneration).
+    await act(async () => {
+      markRead1Deferred.resolve(response({ ok: true }));
+      await Promise.resolve();
+    });
+    await flush();
+    expect(bell.querySelector("span")).toBeNull();
+
+    // Now stale /overview #1 (started BEFORE markInboxAsRead, still latest refreshSequence!) resolves
+    // with old unread_count: 3 -> MUST BE IGNORED by unreadGeneration (not resurrect badge).
+    await act(async () => {
+      overviewBeforeRead.resolve(response({ ...overview, unread_count: 3 }));
+      await Promise.resolve();
+    });
+    await flush();
+    expect(bell.querySelector("span")).toBeNull();
+    const inboxDialog1 = dom.host!.querySelector<HTMLDialogElement>("dialog[open]")!;
+    await click(inboxDialog1.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!);
+
+    // Fresh /overview #2 started AFTER /inbox/read #1 completes DOES update badge to 2.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    await flush();
+    expect(overviewCalls).toBe(2);
+    expect(bell.querySelector("span")?.textContent).toBe("2");
+
+    // Case B: /overview #3 starts DURING in-flight POST /inbox/read #2 and resolves AFTER it completes.
+    await click(bell);
+    expect(bell.querySelector("span")).toBeNull();
+    const inboxDialog2 = dom.host!.querySelector<HTMLDialogElement>("dialog[open]")!;
+    await click(inboxDialog2.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!);
+    await click(topButton("固定费用"));
+    expect(overviewCalls).toBe(3);
+
+    await act(async () => {
+      markRead2Deferred.resolve(response({ ok: true }));
+      await Promise.resolve();
+    });
+    await flush();
+    expect(bell.querySelector("span")).toBeNull();
+
+    await act(async () => {
+      overviewDuringRead.resolve(response({ ...overview, unread_count: 2 }));
+      await Promise.resolve();
+    });
+    await flush();
+    expect(bell.querySelector("span")).toBeNull();
+
+    // Fresh /overview #4 started AFTER /inbox/read #2 completes DOES update unread badge to 1.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    await flush();
+    expect(overviewCalls).toBe(4);
+    expect(bell.querySelector("span")?.textContent).toBe("1");
+  });
+
+  it("passes authoritative open vendor period bill_end to SettleForm instead of stale member bill_end", async () => {
+    const staleMemberCycle = cycle({
+      id: 401,
+      account_id: 2,
+      name: "Active account",
+      vendor_id: 19,
+      vendor_period_id: 1901,
+      vendor_period_name: "Legacy Stale Pool",
+      vendor_period_version: 2,
+      bill_end: "2025-01-15T00:00:00Z",
+    });
+    const overviewMemberCycle = { ...staleMemberCycle, bill_end: null };
+    const vendorWithNullPeriodBillEnd = {
+      id: 19,
+      name: "Legacy Stale Pool",
+      cost_fen: 6_000,
+      creditor_id: 9,
+      creditor_name: "Admin",
+      version: 2,
+      archived_at: null,
+      current_members: [{ account_id: 2, name: "Active account", account_deleted: false, profile_version: 1 }],
+      periods: [
+        {
+          id: 1901,
+          vendor_id: 19,
+          name: "Legacy Stale Pool",
+          cost_fen: 6_000,
+          creditor_id: 9,
+          creditor_name: "Admin",
+          start: "2025-01-01T00:00:00Z",
+          end: null,
+          bill_end: null,
+          start_confirmed: true,
+          version: 2,
+          status: "open",
+          members: [staleMemberCycle],
+        },
+      ],
+    };
+
+    setupFetch({
+      initialOverview: {
+        ...overview,
+        accounts: [account(overviewMemberCycle)],
+      },
+      initialVendors: [vendorWithNullPeriodBillEnd],
+      previewCycle: overviewMemberCycle,
+    });
+
+    await renderApp();
+    await flush();
+
+    await click(topButton("整组结算"));
+    await flush();
+    const dialog = dom.host!.querySelector<HTMLDialogElement>("dialog[open]")!;
+    const endInput = dialog.querySelector<HTMLInputElement>('input[type="datetime-local"]')!;
+    // Must NOT initialize to the stale member bill_end (2025-01-15T08:00 Beijing time).
+    expect(endInput.value).not.toBe("2025-01-15T08:00");
   });
 });

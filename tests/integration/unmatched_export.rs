@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 
 use axum::http::{StatusCode, header};
 use serde_json::{Value, json};

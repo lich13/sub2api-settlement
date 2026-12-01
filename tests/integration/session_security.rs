@@ -22,10 +22,10 @@ use std::{
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
-const LEGACY_SESSION: &str = include_str!("fixtures/session/legacy-restart.json");
+const LEGACY_SESSION: &str = include_str!("../fixtures/session/legacy-restart.json");
 const SOURCE_FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/http/upstream/source.initial.json"
+    "/tests/fixtures/ledger/legacy-written-source.json"
 );
 const EIGHT_HOURS: i64 = 8 * 60 * 60;
 

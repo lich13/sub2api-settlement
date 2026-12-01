@@ -99,4 +99,43 @@ describe("Modal draft and IME guards", () => {
     });
     expect(close).toHaveBeenCalledTimes(1);
   });
+
+  it("does not preventDefault or lock imeEscape on normal CJK Process keyCode 229 typing", async () => {
+    const close = vi.fn();
+    await dom.render(
+      <Modal title="中文输入窗口" close={close}>
+        <input />
+      </Modal>,
+    );
+    const input = dom.host!.querySelector("input")!;
+    const dialog = dom.host!.querySelector("dialog")!;
+
+    let processEvent!: KeyboardEvent;
+    await act(async () => {
+      input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      processEvent = new KeyboardEvent("keydown", {
+        key: "Process",
+        keyCode: 229,
+        bubbles: true,
+        cancelable: true,
+      });
+      input.dispatchEvent(processEvent);
+      input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    });
+    expect(processEvent.defaultPrevented).toBe(false);
+
+    // A genuine Escape after composition ends must still close the clean dialog.
+    await act(async () => {
+      input.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          keyCode: 27,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      dialog.dispatchEvent(new Event("cancel", { cancelable: true }));
+    });
+    expect(close).toHaveBeenCalledTimes(1);
+  });
 });

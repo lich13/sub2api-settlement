@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api, fromInput } from "./api";
+import { api, errorMessage, fromInput, isAbortError } from "./api";
 import type { Preview } from "./types";
 
 export function useAutoPreview({
@@ -8,14 +8,12 @@ export function useAutoPreview({
   end,
   revision,
   paused = false,
-  onResult,
 }: {
   ids: number[];
   expenseIds: number[];
   end: string;
   revision: string;
   paused?: boolean;
-  onResult?: (preview: Preview) => void;
 }) {
   let cutoff = "";
   try {
@@ -39,20 +37,40 @@ export function useAutoPreview({
   const completedAttempt = useRef(-1);
   const generation = useRef(0);
   const previousEnd = useRef(end);
-  const callback = useRef(onResult);
-  callback.current = onResult;
-  const refresh = async () => {
-    ++generation.current;
-    setState((s) => ({ ...s, loading: true, error: "" }));
-    setAttempt((x) => x + 1);
-  };
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
+  const waiters = useRef<Array<(preview: Preview | null) => void>>([]);
+
+  function resolveWaiters(result: Preview | null) {
+    if (!waiters.current.length) return;
+    const list = waiters.current.splice(0, waiters.current.length);
+    for (const resolve of list) resolve(result);
+  }
+
+  useEffect(() => () => resolveWaiters(null), []);
+
+  const refresh = () =>
+    new Promise<Preview | null>((resolve) => {
+      if (pausedRef.current) {
+        resolve(null);
+        return;
+      }
+      waiters.current.push(resolve);
+      ++generation.current;
+      setState((s) => ({ ...s, loading: true, error: "" }));
+      setAttempt((x) => x + 1);
+    });
+
   useEffect(() => {
     const token = ++generation.current;
     let expiry: ReturnType<typeof setTimeout> | undefined;
     let expiredWhileHidden = false;
     const changedEnd = previousEnd.current !== end;
     previousEnd.current = end;
-    if (paused) return;
+    if (paused) {
+      resolveWaiters(null);
+      return;
+    }
     if (!cutoff) {
       setState((s) => ({
         key,
@@ -61,6 +79,7 @@ export function useAutoPreview({
         error: "请填写有效的结束时间",
         loading: false,
       }));
+      resolveWaiters(null);
       return;
     }
     const armExpiry = (expiresAt: string) => {
@@ -77,7 +96,11 @@ export function useAutoPreview({
       );
     };
     const onVisible = () => {
-      if (!document.hidden && expiredWhileHidden && token === generation.current) {
+      if (
+        !document.hidden &&
+        expiredWhileHidden &&
+        token === generation.current
+      ) {
         expiredWhileHidden = false;
         void refresh();
       }
@@ -90,6 +113,7 @@ export function useAutoPreview({
       completedAttempt.current === attempt &&
       Date.parse(current.preview.expires_at) > Date.now()
     ) {
+      resolveWaiters(current.preview);
       document.addEventListener("visibilitychange", onVisible);
       armExpiry(current.preview.expires_at);
       return () => {
@@ -106,14 +130,20 @@ export function useAutoPreview({
       loading: true,
     }));
     document.addEventListener("visibilitychange", onVisible);
+    const controller = new AbortController();
     const timer = setTimeout(
       async () => {
         try {
-          const result = await api<Preview>("/previews", "POST", {
-            ids,
-            expense_ids: expenseIds,
-            end: cutoff,
-          });
+          const result = await api<Preview>(
+            "/previews",
+            "POST",
+            {
+              ids,
+              expense_ids: expenseIds,
+              end: cutoff,
+            },
+            controller.signal,
+          );
           if (token !== generation.current || latestKey.current !== key) return;
           completedAttempt.current = attempt;
           setState({
@@ -123,17 +153,19 @@ export function useAutoPreview({
             error: "",
             loading: false,
           });
-          callback.current?.(result);
+          resolveWaiters(result);
           armExpiry(result.expires_at);
         } catch (error) {
+          if (isAbortError(error)) return;
           if (token === generation.current && latestKey.current === key) {
             setState((s) => ({
               key,
               preview: null,
               lastPreview: s.lastPreview,
-              error: (error as Error).message,
+              error: errorMessage(error),
               loading: false,
             }));
+            resolveWaiters(null);
           }
         }
       },
@@ -143,10 +175,13 @@ export function useAutoPreview({
       ++generation.current;
       clearTimeout(timer);
       clearTimeout(expiry);
+      controller.abort();
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [key, attempt, paused]);
-  const freshPreview = state.key === key && !state.loading ? state.preview : null;
+
+  const freshPreview =
+    state.key === key && !state.loading ? state.preview : null;
   return {
     preview: freshPreview,
     lastPreview: freshPreview ?? state.lastPreview,

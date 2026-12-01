@@ -48,20 +48,21 @@ afterEach(() => {
 });
 
 describe("useAutoPreview", () => {
-  it("previews on open with the Beijing cutoff and calls the current result callback", async () => {
+  it("previews on open with the Beijing cutoff and refresh() resolves with the fresh preview", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-09-30T00:00:00.000Z"));
-    const result = preview("preview-1");
-    const fetcher = vi.fn().mockResolvedValue(response(result));
+    const firstResult = preview("preview-1");
+    const refreshedDeferred = deferred<Response>();
+    const refreshedResult = preview("preview-2");
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(response(firstResult))
+      .mockReturnValueOnce(refreshedDeferred.promise);
     vi.stubGlobal("fetch", fetcher);
-    const initialCallback = vi.fn();
-    const latestCallback = vi.fn();
     const input: HookInput = {
       ids: [4, 9],
       expenseIds: [12],
       end: "2026-10-01T00:30",
       revision: "r1",
-      onResult: initialCallback,
     };
 
     await mount(input);
@@ -76,15 +77,28 @@ describe("useAutoPreview", () => {
       expense_ids: [12],
       end: "2026-09-30T16:30:00.000Z",
     });
-    expect(current()).toMatchObject({ preview: result, loading: false, error: "" });
-    expect(initialCallback).toHaveBeenCalledWith(result);
+    expect(current()).toMatchObject({ preview: firstResult, loading: false, error: "" });
 
-    // A fresh callback can retain the result in caller state without restarting the request.
-    await rerender({ ...input, onResult: latestCallback });
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    await act(async () => current().refresh());
+    // refresh() returns a real promise that stays pending until the new preview resolves.
+    let settled: Preview | null | undefined;
+    let refreshPromise!: Promise<Preview | null>;
+    await act(async () => {
+      refreshPromise = current().refresh();
+      void refreshPromise.then((res) => {
+        settled = res;
+      });
+    });
     await advance(0);
-    expect(latestCallback).toHaveBeenCalledWith(result);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(settled).toBeUndefined();
+
+    await act(async () => {
+      refreshedDeferred.resolve(response(refreshedResult));
+      await Promise.resolve();
+    });
+    await expect(refreshPromise).resolves.toEqual(refreshedResult);
+    expect(settled).toEqual(refreshedResult);
+    expect(current()).toMatchObject({ preview: refreshedResult, loading: false, error: "" });
   });
 
   it("debounces a changed end time and ignores a response for the previous inputs", async () => {
@@ -95,9 +109,8 @@ describe("useAutoPreview", () => {
       .mockReturnValueOnce(oldResponse.promise)
       .mockReturnValueOnce(newResponse.promise);
     vi.stubGlobal("fetch", fetcher);
-    const onResult = vi.fn();
     const first: HookInput = {
-      ids: [1], expenseIds: [], end: "2026-10-01T10:00", revision: "r1", onResult,
+      ids: [1], expenseIds: [], end: "2026-10-01T10:00", revision: "r1",
     };
     await mount(first);
     await advance(0);
@@ -115,15 +128,12 @@ describe("useAutoPreview", () => {
       oldResponse.resolve(response(preview("stale")));
     });
     expect(current().preview).toBeNull();
-    expect(onResult).not.toHaveBeenCalled();
 
     const fresh = preview("fresh");
     await act(async () => {
       newResponse.resolve(response(fresh));
     });
     expect(current()).toMatchObject({ preview: fresh, loading: false });
-    expect(onResult).toHaveBeenCalledTimes(1);
-    expect(onResult).toHaveBeenCalledWith(fresh);
   });
 
   it("recomputes on revision changes and retries after a request error", async () => {
@@ -142,8 +152,12 @@ describe("useAutoPreview", () => {
     await advance(0);
     expect(current()).toMatchObject({ preview: null, loading: false, error: "temporary failure" });
 
-    await act(async () => current().refresh());
+    let retryPromise!: Promise<Preview | null>;
+    await act(async () => {
+      retryPromise = current().refresh();
+    });
     await advance(0);
+    await expect(retryPromise).resolves.toEqual(success);
     expect(current()).toMatchObject({ preview: success, loading: false, error: "" });
     expect(fetcher).toHaveBeenCalledTimes(2);
 

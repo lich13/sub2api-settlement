@@ -3,11 +3,10 @@
 These files contain synthetic users, requests, account names, money, session
 keys and tokens. No production database, session or upstream was used.
 
-- `http/upstream/source.initial.json` provides the synthetic source snapshot
-  for isolated HTTP, reminder and operations tests.
 - `ledger/legacy-written.sql` and `ledger/legacy-written-source.json` provide a
   restorable dump of a synthetic legacy ledger and its matching source snapshot
-  for migration, backup and restart continuation tests.
+  for migration, backup, restart continuation, HTTP, reminder and operations
+  tests.
 - `session/legacy-restart.json` contains public synthetic cryptographic vectors
   for validating Fernet session rotation and restart continuation.
 

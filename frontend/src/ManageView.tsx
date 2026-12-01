@@ -1,6 +1,6 @@
-import { memo } from "react";
-import { date, money } from "./api";
-import { Empty, FormError, Status } from "./Forms";
+import { memo, useMemo } from "react";
+import { date, money } from "./format";
+import { Empty, FormError, SkeletonList, SkeletonTable, Status } from "./ui";
 import type { Cycle, DeletionJob } from "./types";
 
 const deletionLabels: Record<string, string> = {
@@ -10,8 +10,18 @@ const deletionLabels: Record<string, string> = {
   failed: "删除未完成",
 };
 
+const deletionStatusTone: Record<string, string> = {
+  queued: "pending",
+  running: "open",
+  verify: "warning",
+  failed: "warning",
+};
+
 export const ManageCyclesTable = memo(function ManageCyclesTable({
   cycles,
+  loading = false,
+  query = "",
+  filter = "all",
   archivedVendorIds,
   onDetail,
   onManageVendor,
@@ -21,6 +31,9 @@ export const ManageCyclesTable = memo(function ManageCyclesTable({
   onVoidVendor,
 }: {
   cycles: Cycle[];
+  loading?: boolean;
+  query?: string;
+  filter?: string;
   archivedVendorIds?: Set<number>;
   onDetail: (cycleId: number) => void;
   onManageVendor: (vendorId?: number) => void;
@@ -29,6 +42,26 @@ export const ManageCyclesTable = memo(function ManageCyclesTable({
   onVoid: (cycle: Cycle) => void;
   onVoidVendor?: (cycle: Cycle) => void;
 }) {
+  const filteredCycles = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return cycles.filter((c) => {
+      if (filter !== "all" && c.status !== filter) return false;
+      if (
+        q &&
+        !`${c.name} ${c.vendor_period_name || ""} ${c.creditor_name || ""} ${c.id}`
+          .toLowerCase()
+          .includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [cycles, query, filter]);
+
+  if (loading && !cycles.length) {
+    return <SkeletonTable rows={4} />;
+  }
+
   return (
     <div className="table-shell">
       <table className="history-table">
@@ -42,7 +75,7 @@ export const ManageCyclesTable = memo(function ManageCyclesTable({
           </tr>
         </thead>
         <tbody>
-          {cycles.map((c) => {
+          {filteredCycles.map((c) => {
             const vendorArchived =
               c.vendor_id != null && archivedVendorIds?.has(c.vendor_id);
             return (
@@ -140,32 +173,43 @@ export const ManageCyclesTable = memo(function ManageCyclesTable({
           })}
         </tbody>
       </table>
-      {!cycles.length && <Empty text="暂无周期" />}
+      {!filteredCycles.length && <Empty text="暂无周期" />}
     </div>
   );
 });
 
 export const DeletionsList = memo(function DeletionsList({
   deletions,
+  loading = false,
   busy,
   onRetry,
   onCancel,
 }: {
   deletions: DeletionJob[];
+  loading?: boolean;
   busy: boolean;
   onRetry: (job: DeletionJob) => void;
   onCancel: (job: DeletionJob) => void;
 }) {
-  const active = deletions.filter(
-    (j) => !["done", "cancelled"].includes(j.status),
+  const active = useMemo(
+    () => deletions.filter((j) => !["done", "cancelled"].includes(j.status)),
+    [deletions],
   );
+  if (loading && !deletions.length) {
+    return <SkeletonList rows={3} />;
+  }
   return (
     <div className="deletion-list">
       {active.map((job) => (
         <div className="deletion-row" key={job.id}>
           <div>
             <strong>{job.account_name}</strong>
-            <span>{deletionLabels[job.status] || job.status}</span>
+            <div className="deletion-badge-row">
+              <Status
+                value={deletionStatusTone[job.status] || job.status}
+                label={deletionLabels[job.status] || job.status}
+              />
+            </div>
             <FormError error={job.error || ""} />
           </div>
           <span className="muted">{date(job.updated_at)}</span>

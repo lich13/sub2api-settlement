@@ -201,7 +201,18 @@ pub fn normalize(kind: &str, mut v: Value) -> Result<Value> {
     if kind == "vendor-bill-confirm" {
         return normalize("bill-confirm", v);
     }
-    if kind != "vendor-bill-preview" && kind.contains("vendor") {
+    if matches!(
+        kind,
+        "create-vendor"
+            | "add-vendor-members"
+            | "renew-vendor"
+            | "archive-vendor"
+            | "void-vendor"
+            | "edit-vendor-period"
+            | "vendor-start-confirm"
+            | "vendor-member"
+            | "vendor-renewal"
+    ) {
         return normalize_vendor(kind, v);
     }
     if !v.is_object() {
@@ -399,6 +410,7 @@ pub fn normalize(kind: &str, mut v: Value) -> Result<Value> {
     }
     for k in ["start", "end"] {
         if fields.contains(&k) && !v[k].is_null() {
+            string(&v, k, 1, 100)?;
             v[k] = json!(date_time(text(&v, k))?);
         }
     }
@@ -446,7 +458,12 @@ pub fn normalize(kind: &str, mut v: Value) -> Result<Value> {
             )?;
             string(&v, "file_name", 0, 200)?;
             if !v["csv"].is_null() {
-                string(&v, "csv", 0, 10 * 1024 * 1024)?;
+                let Some(s) = v["csv"].as_str() else {
+                    return Err(Error::invalid("字段 csv 必须是文本"));
+                };
+                if s.len() > 10 * 1024 * 1024 {
+                    return Err(Error::invalid("CSV 内容不能超过 10 MiB"));
+                }
             }
         }
         "settle" => {

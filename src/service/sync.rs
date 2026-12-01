@@ -12,6 +12,8 @@ struct StageSummary {
     scanned: i64,
     max_id: i64,
     staged: usize,
+    seen_ids: Vec<i64>,
+    min_created_at: Option<String>,
 }
 
 impl Service {
@@ -20,8 +22,9 @@ impl Service {
         if !force && guard.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
             return Ok(());
         }
+        self.run_sync(None, !force).await?;
         *guard = Some(Instant::now());
-        self.run_sync(None, !force).await
+        Ok(())
     }
     pub async fn sync_selection(
         &self,
@@ -97,17 +100,11 @@ impl Service {
         mut scopes: Option<Vec<Scope>>,
         incremental: bool,
     ) -> Result<()> {
-        if scopes.is_none() {
-            self.inventory.refresh(true).await;
-        }
+        let scheduled = scopes.is_none();
         let mem_inc = self.sync_state.read().await.last_incremental.clone();
-        let mut checkpoint = Checkpoint::load(
-            &self.store,
-            mem_inc.as_deref(),
-            scopes.is_none(),
-            incremental,
-        )
-        .await?;
+        let mut checkpoint =
+            Checkpoint::load(&self.store, mem_inc.as_deref(), scheduled, incremental).await?;
+        let account_fetch_seq = scheduled.then(|| self.inventory.begin_fetch());
         let mut snapshot = if checkpoint.incremental() {
             self.source
                 .incremental(checkpoint.watermark, &checkpoint.since()?)
@@ -115,6 +112,14 @@ impl Service {
         } else {
             self.source.snapshot(scopes.clone()).await?
         };
+        if let Some(seq) = account_fetch_seq
+            && let Err(err) = self
+                .inventory
+                .apply_snapshot(seq, snapshot.header.accounts.clone())
+                .await
+        {
+            tracing::warn!(error = %err, "failed to apply synced account snapshot to inventory");
+        }
         if scopes.is_some() || checkpoint.incremental() || checkpoint.daily() {
             let mut db = self.store.conn().await?;
             let counts = store::meta(&mut db, "cleanup_counts").await?;
@@ -125,8 +130,7 @@ impl Service {
             if changed {
                 scopes = None;
                 checkpoint.full();
-                drop(snapshot);
-                snapshot = self.source.snapshot(None).await?;
+                snapshot.unrestrict().await?;
             }
         }
         let current: BTreeMap<_, _> = snapshot
@@ -150,23 +154,37 @@ impl Service {
             checkpoint.full();
             snapshot.unrestrict().await?;
         }
+        let mut skip_usage_stage = false;
         if checkpoint.daily() {
             checkpoint.fingerprints = Some(snapshot.fingerprints().await?);
-            scopes = Some(
-                checkpoint
-                    .changed_scopes(&self.store, &roots, &known)
-                    .await?,
-            );
-            snapshot
-                .restrict(scopes.clone().unwrap_or_default())
+            let changed = checkpoint
+                .changed_scopes(&self.store, &roots, &known)
                 .await?;
+            if changed.is_empty() {
+                skip_usage_stage = true;
+                scopes = Some(Vec::new());
+            } else {
+                snapshot.restrict(changed.clone()).await?;
+                scopes = Some(changed);
+            }
         } else if checkpoint.incremental() {
             // An incremental cursor is not evidence that older records vanished.
             scopes = Some(vec![]);
         }
-        let summary = self
-            .stage(&mut snapshot, &roots, &known, checkpoint.incremental())
-            .await?;
+        let summary = if skip_usage_stage {
+            StageSummary {
+                cleared: false,
+                scanned: 0,
+                max_id: 0,
+                staged: 0,
+                seen_ids: Vec::new(),
+                min_created_at: None,
+            }
+        } else {
+            let collect_seen = scopes.is_none() || scopes.as_ref().is_some_and(|s| !s.is_empty());
+            self.stage(&mut snapshot, &roots, &known, collect_seen)
+                .await?
+        };
         if checkpoint.reconcile() && checkpoint.fingerprints.is_none() {
             checkpoint.fingerprints = Some(snapshot.fingerprints().await?);
         }
@@ -194,9 +212,12 @@ impl Service {
             return Ok(());
         }
         let mut db = self.store.write().await?;
-        if !summary.cleared {
+        if !summary.cleared
+            && optional(&mut db, "SELECT 1 FROM rust_sync_stage LIMIT 1", &[])
+                .await?
+                .is_some()
+        {
             exec(&mut db, "DELETE FROM rust_sync_stage", &[]).await?;
-            exec(&mut db, "DELETE FROM rust_sync_changed", &[]).await?;
         }
         let persisted_seq = if self.inventory.needs_persist().await {
             Some(self.inventory.persist_seq(&mut db).await?)
@@ -221,18 +242,11 @@ impl Service {
         }
         let (old_coverage_from, old_gaps) = Self::coverage_meta(&mut db).await?;
         if old_coverage_from.is_null() {
-            let minimum = one(
-                &mut db,
-                "SELECT min(created_at) AS first FROM rust_sync_stage",
-                &[],
-            )
-            .await?;
-            store::put(
-                &mut db,
-                "coverage_from",
-                &json!(minimum["first"].as_str().unwrap_or(&time::now())),
-            )
-            .await?;
+            let first = match summary.min_created_at.as_deref() {
+                Some(ts) => ts.to_owned(),
+                None => time::now(),
+            };
+            store::put(&mut db, "coverage_from", &json!(first)).await?;
         }
         self.coverage(
             &mut db,
@@ -240,10 +254,12 @@ impl Service {
             &roots,
             &known,
             scopes.as_deref(),
+            &summary.seen_ids,
+            summary.staged > 0,
         )
         .await?;
         let mut changed_windows = BTreeMap::<i64, (String, String)>::new();
-        {
+        if summary.staged > 0 {
             use futures_util::TryStreamExt;
             use sqlx::Row;
             let mut stream = sqlx::query(
@@ -278,19 +294,19 @@ impl Service {
             }
         }
         if !changed_windows.is_empty() {
-            let root_ids: Vec<i64> = changed_windows.keys().copied().collect();
-            for chunk in root_ids.chunks(1024) {
-                let mut q = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                    "INSERT OR IGNORE INTO rust_sync_changed(root_id) ",
-                );
-                q.push_values(chunk, |mut b, id| {
-                    b.push_bind(*id);
-                });
-                q.build().execute(&mut *db).await?;
-            }
             exec(&mut db,"INSERT INTO usage SELECT s.id,s.account_id,s.root_id,s.user_id,s.amount,s.created_at FROM rust_sync_stage s LEFT JOIN usage u ON u.id=s.id WHERE u.id IS NULL OR u.account_id!=s.account_id OR u.root_id!=s.root_id OR u.user_id!=s.user_id OR u.amount!=s.amount OR u.created_at!=s.created_at ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id,root_id=excluded.root_id,user_id=excluded.user_id,amount=excluded.amount,created_at=excluded.created_at",&[]).await?;
             exec(&mut db,"INSERT INTO usage_details SELECT s.id,s.detail FROM rust_sync_stage s LEFT JOIN usage_details d ON d.usage_id=s.id WHERE s.detail IS NOT NULL AND (d.payload IS NULL OR d.payload!=s.detail) ON CONFLICT(usage_id) DO UPDATE SET payload=excluded.payload",&[]).await?;
-            exec(&mut db,"INSERT INTO rust_root_versions(root_id,version) SELECT root_id,1 FROM rust_sync_changed WHERE 1 ON CONFLICT(root_id) DO UPDATE SET version=version+1",&[]).await?;
+            let root_ids: Vec<i64> = changed_windows.keys().copied().collect();
+            for chunk in root_ids.chunks(512) {
+                let mut q = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                    "INSERT INTO rust_root_versions(root_id,version) ",
+                );
+                q.push_values(chunk, |mut b, id| {
+                    b.push_bind(*id).push_bind(1_i64);
+                });
+                q.push(" ON CONFLICT(root_id) DO UPDATE SET version=version+1");
+                q.build().execute(&mut *db).await?;
+            }
         }
         let sync_now = time::now();
         store::put(&mut db, "last_sync", &json!(sync_now)).await?;
@@ -302,9 +318,10 @@ impl Service {
         checkpoint
             .publish(&mut db, &roots, &sync_now, summary.scanned, summary.max_id)
             .await?;
-        exec(&mut db, "DELETE FROM rust_sync_stage", &[]).await?;
-        exec(&mut db, "DELETE FROM rust_sync_changed", &[]).await?;
-        if scopes.is_none() {
+        if summary.staged > 0 {
+            exec(&mut db, "DELETE FROM rust_sync_stage", &[]).await?;
+        }
+        if scheduled {
             exec(
                 &mut db,
                 "DELETE FROM sessions WHERE expires_at<=?",
@@ -326,11 +343,16 @@ impl Service {
             }
         }
         db.commit().await?;
+        if checkpoint.reconcile()
+            && let Err(err) = self.store.optimize().await
+        {
+            tracing::warn!(error = %err, "sqlite PRAGMA optimize after reconcile failed");
+        }
         {
             let mut state = self.sync_state.write().await;
             state.last_sync = Some(sync_now.clone());
             state.persisted_last_sync = Some(sync_now.clone());
-            if scopes.is_none() {
+            if scheduled {
                 state.last_incremental = Some(sync_now);
             }
             state.sync_error = None;
@@ -351,7 +373,7 @@ impl Service {
         .await?;
         let mut drift = Vec::new();
         let mut member_cache = BTreeMap::<i64, Vec<Value>>::new();
-        let mut vendor_cache = BTreeMap::<i64, Value>::new();
+        let mut vendor_cache = BTreeMap::<i64, String>::new();
         let overlaps = |aid: i64, start: &str, end: &str| -> bool {
             changed_windows
                 .get(&aid)
@@ -389,16 +411,9 @@ impl Service {
             }
             if pid != 0 {
                 if let std::collections::btree_map::Entry::Vacant(entry) = vendor_cache.entry(pid) {
-                    entry.insert(
-                        self.vendor_calculation(&mut db, pid, end, None, false)
-                            .await?,
-                    );
+                    entry.insert(self.vendor_period_digest(&mut db, pid, end).await?);
                 }
-                let calc = array(&vendor_cache[&pid]["calculations"])
-                    .iter()
-                    .find(|c| c["cycle"]["id"] == m["cycle_id"])
-                    .ok_or_else(Error::unavailable)?;
-                if calc["digest"] != m["digest"] {
+                if vendor_cache[&pid] != text(&m, "digest") {
                     drift.push(m["id"].clone());
                 }
             } else {
@@ -410,10 +425,8 @@ impl Service {
                 .await?;
                 let snap: Value = serde_json::from_str(text(&s, "snapshot"))?;
                 let snap_end = text(&snap, "end");
-                let calc = self
-                    .preview_calculation(&mut db, &snap["cycle"], snap_end)
-                    .await?;
-                if calc["digest"] != m["digest"]
+                let calc_digest = self.cycle_digest(&mut db, &snap["cycle"], snap_end).await?;
+                if calc_digest != text(&m, "digest")
                     || (snap["cycle"]["cost_source"] != "upstream_bill"
                         && Self::coverage_error_from(
                             &coverage_from,
@@ -431,7 +444,12 @@ impl Service {
         if !drift.is_empty() {
             let mut db = self.store.write().await?;
             for id in drift {
-                exec(&mut db, "UPDATE settlements SET drift=1 WHERE id=?", &[id]).await?;
+                exec(
+                    &mut db,
+                    "UPDATE settlements SET drift=1 WHERE id=? AND status='active'",
+                    &[id],
+                )
+                .await?;
             }
             db.commit().await?;
         }
@@ -466,27 +484,38 @@ impl Service {
         snapshot: &mut Snapshot,
         roots: &BTreeMap<i64, i64>,
         known: &BTreeMap<i64, i64>,
-        incremental_filter: bool,
+        collect_seen: bool,
     ) -> Result<StageSummary> {
         let mut summary = StageSummary {
             cleared: false,
             scanned: 0,
             max_id: 0,
             staged: 0,
+            seen_ids: Vec::new(),
+            min_created_at: None,
         };
-        let has_presence = if incremental_filter {
+        let has_presence = {
             let mut db = self.store.conn().await?;
             optional(&mut db, "SELECT 1 FROM rust_source_presence LIMIT 1", &[])
                 .await?
                 .is_some()
-        } else {
-            false
         };
         while let Some(batch) = snapshot.next().await? {
             summary.scanned += batch.len() as i64;
             let mut normalized = Vec::with_capacity(batch.len());
             for r in batch {
                 summary.max_id = summary.max_id.max(r.id);
+                if collect_seen {
+                    summary.seen_ids.push(r.id);
+                }
+                match &mut summary.min_created_at {
+                    Some(min_at) if r.created_at.as_str() < min_at.as_str() => {
+                        min_at.clear();
+                        min_at.push_str(&r.created_at);
+                    }
+                    None => summary.min_created_at = Some(r.created_at.clone()),
+                    _ => {}
+                }
                 let root = *roots
                     .get(&r.account_id)
                     .or(known.get(&r.account_id))
@@ -502,7 +531,7 @@ impl Service {
                     detail,
                 ));
             }
-            if incremental_filter && has_presence && !normalized.is_empty() {
+            if has_presence && !normalized.is_empty() {
                 use sqlx::Row;
                 let ids_json = dumps(&normalized.iter().map(|r| r.0).collect::<Vec<_>>());
                 let mut db = self.store.conn().await?;
@@ -553,7 +582,6 @@ impl Service {
             let mut db = self.store.write().await?;
             if !summary.cleared {
                 exec(&mut db, "DELETE FROM rust_sync_stage", &[]).await?;
-                exec(&mut db, "DELETE FROM rust_sync_changed", &[]).await?;
                 summary.cleared = true;
             }
             for chunk in normalized.chunks(1024) {
@@ -573,8 +601,13 @@ impl Service {
             }
             db.commit().await?;
         }
+        if collect_seen {
+            summary.seen_ids.sort_unstable();
+            summary.seen_ids.dedup();
+        }
         Ok(summary)
     }
+    #[allow(clippy::too_many_arguments)]
     async fn coverage(
         &self,
         db: &mut Db,
@@ -582,6 +615,8 @@ impl Service {
         roots: &BTreeMap<i64, i64>,
         known: &BTreeMap<i64, i64>,
         scopes: Option<&[Scope]>,
+        seen_ids: &[i64],
+        has_staged: bool,
     ) -> Result<()> {
         if optional(
             db,
@@ -608,10 +643,16 @@ impl Service {
             .collect();
         if let Some(scopes) = scopes {
             for scope in scopes {
-                for chunk in scope.known_ids.chunks(2048) {
+                let missing: Vec<i64> = scope
+                    .known_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| seen_ids.binary_search(id).is_err())
+                    .collect();
+                for chunk in missing.chunks(2048) {
                     let ids = dumps(&chunk);
                     let gone = sqlx::query_scalar::<_, i64>(
-                        "SELECT p.id FROM rust_source_presence p JOIN json_each(?) j ON j.value=p.id LEFT JOIN rust_sync_stage s ON s.id=p.id WHERE s.id IS NULL",
+                        "SELECT p.id FROM rust_source_presence p JOIN json_each(?) j ON j.value=p.id",
                     )
                     .bind(&ids)
                     .fetch_all(&mut *db)
@@ -628,20 +669,45 @@ impl Service {
                 }
             }
         } else {
-            pending.extend(all(db,"SELECT p.id FROM rust_source_presence p LEFT JOIN rust_sync_stage s ON s.id=p.id WHERE s.id IS NULL",&[]).await?.iter().map(|r|int(r,"id")));
+            let mut gone = Vec::new();
+            {
+                use futures_util::TryStreamExt;
+                use sqlx::Row;
+                let mut stream =
+                    sqlx::query("SELECT id FROM rust_source_presence ORDER BY id").fetch(&mut *db);
+                let mut idx = 0_usize;
+                while let Some(row) = stream.try_next().await? {
+                    let id: i64 = row.try_get(0)?;
+                    while idx < seen_ids.len() && seen_ids[idx] < id {
+                        idx += 1;
+                    }
+                    if idx < seen_ids.len() && seen_ids[idx] == id {
+                        idx += 1;
+                    } else {
+                        gone.push(id);
+                    }
+                }
+            }
+            if !gone.is_empty() {
+                pending.extend(gone.iter().copied());
+                for chunk in gone.chunks(2048) {
+                    exec(
+                        db,
+                        "DELETE FROM rust_source_presence WHERE id IN (SELECT value FROM json_each(?))",
+                        &[Value::String(dumps(&chunk))],
+                    )
+                    .await?;
+                }
+            }
+        }
+        if has_staged {
             exec(
                 db,
-                "DELETE FROM rust_source_presence WHERE id NOT IN (SELECT id FROM rust_sync_stage)",
+                "INSERT OR IGNORE INTO rust_source_presence SELECT id FROM rust_sync_stage",
                 &[],
             )
             .await?;
         }
-        exec(
-            db,
-            "INSERT OR IGNORE INTO rust_source_presence SELECT id FROM rust_sync_stage",
-            &[],
-        )
-        .await?;
         if !pending.is_empty() {
             let present = sqlx::query_scalar::<_, i64>(
                 "SELECT value AS id FROM json_each(?) WHERE value IN (SELECT id FROM rust_source_presence)",

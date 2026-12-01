@@ -106,7 +106,7 @@ impl Checkpoint {
             .map(|f| ((f.account_id, f.day.clone()), f))
             .collect();
         let keys: BTreeSet<_> = old.keys().chain(current.keys()).cloned().collect();
-        let mut scopes = Vec::new();
+        let mut pending_scopes = Vec::new();
         for (account, day) in keys {
             let key = (account, day.clone());
             if let (Some(old), Some(new)) = (old.get(&key), current.get(&key))
@@ -119,15 +119,42 @@ impl Checkpoint {
             }
             let start = time::instant(&format!("{day}T00:00:00Z"))?;
             let end = time::format(time::parse(&start)? + time::Duration::days(1));
-            let known_ids = sqlx::query_scalar::<_, i64>(
-                "SELECT id FROM usage WHERE account_id=? AND created_at>=? AND created_at<? ORDER BY id",
-            )
-            .bind(account)
-            .bind(&start)
-            .bind(&end)
-            .fetch_all(&mut *db)
-            .await?;
-            scopes.push(Scope {
+            pending_scopes.push((account, start, end));
+        }
+        if pending_scopes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut known_by_idx: Vec<Vec<i64>> = vec![Vec::new(); pending_scopes.len()];
+        {
+            use sqlx::Row;
+            for (chunk_idx, chunk) in pending_scopes.chunks(200).enumerate() {
+                let base = chunk_idx * 200;
+                let mut q = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                    "WITH ranges(idx, account_id, start_at, end_at) AS (",
+                );
+                q.push_values(chunk.iter().enumerate(), |mut b, (offset, (acc, s, e))| {
+                    b.push_bind((base + offset) as i64)
+                        .push_bind(*acc)
+                        .push_bind(s)
+                        .push_bind(e);
+                });
+                q.push(
+                    ") SELECT r.idx, u.id FROM ranges r JOIN usage u \
+                     ON u.account_id=r.account_id AND u.created_at>=r.start_at AND u.created_at<r.end_at \
+                     ORDER BY r.idx, u.id",
+                );
+                let rows = q.build().fetch_all(&mut *db).await?;
+                for row in rows {
+                    let idx = row.try_get::<i64, _>(0)? as usize;
+                    let id: i64 = row.try_get(1)?;
+                    known_by_idx[idx].push(id);
+                }
+            }
+        }
+        let scopes = pending_scopes
+            .into_iter()
+            .zip(known_by_idx)
+            .map(|((account, start, end), known_ids)| Scope {
                 root: *roots
                     .get(&account)
                     .or(known.get(&account))
@@ -136,8 +163,8 @@ impl Checkpoint {
                 start,
                 end,
                 known_ids,
-            });
-        }
+            })
+            .collect();
         Ok(scopes)
     }
     pub async fn publish(
@@ -185,17 +212,23 @@ impl Checkpoint {
                 &[],
             )
             .await?;
-            for row in existing {
-                let aid = int(&row, "account_id");
-                let day = text(&row, "day");
-                if !current_keys.contains(&(aid, day)) {
-                    exec(
-                        db,
-                        "DELETE FROM rust_usage_fingerprints WHERE account_id=? AND day=?",
-                        &[json!(aid), json!(day)],
-                    )
-                    .await?;
-                }
+            let stale: Vec<(i64, String)> = existing
+                .into_iter()
+                .filter_map(|row| {
+                    let aid = int(&row, "account_id");
+                    let day = text(&row, "day");
+                    (!current_keys.contains(&(aid, day))).then(|| (aid, day.to_owned()))
+                })
+                .collect();
+            for chunk in stale.chunks(256) {
+                let mut q = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                    "DELETE FROM rust_usage_fingerprints WHERE (account_id, day) IN (",
+                );
+                q.push_values(chunk, |mut b, (aid, day)| {
+                    b.push_bind(*aid).push_bind(day);
+                });
+                q.push(")");
+                q.build().execute(&mut *db).await?;
             }
             for chunk in fingerprints.chunks(256) {
                 let mut q = sqlx::QueryBuilder::<sqlx::Sqlite>::new(

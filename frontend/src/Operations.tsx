@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown } from "./Icons";
-import { Empty, FormError } from "./Forms";
+import { Empty, FormError, SkeletonList } from "./ui";
 import { Select } from "./Modal";
-import { api, date, downloadCsv, fromInput, money } from "./api";
+import { api, downloadCsv, errorMessage, isAbortError } from "./api";
+import { date, fromInput, money } from "./format";
 
 const activeActions: [string, string][] = [
   ["add_vendor_members", "追加账号组成员"],
@@ -66,24 +67,43 @@ type Status = {
   sync_error: string | null;
   accounts: { checked_at: string | null; error: string | null };
   pending_deletions: number;
-  checkpoint: null | { mode: string; watermark: number; last_reconciled: string };
+  checkpoint: null | {
+    mode: string;
+    watermark: number;
+    last_reconciled: string;
+  };
 };
 
 export function OperationStatus() {
   const [status, setStatus] = useState<Status | null>(null);
   const [error, setError] = useState("");
+  const inFlight = useRef(false);
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
     async function load() {
-      if (document.visibilityState === "hidden") return;
+      if (document.visibilityState === "hidden" || inFlight.current) return;
+      inFlight.current = true;
       try {
-        const value = await api<Status>("/operations/status");
+        const value = await api<Status>(
+          "/operations/status",
+          "GET",
+          undefined,
+          controller.signal,
+        );
         if (active) {
-          setStatus(value);
+          setStatus((prev) =>
+            prev && JSON.stringify(prev) === JSON.stringify(value)
+              ? prev
+              : value,
+          );
           setError("");
         }
       } catch (e) {
-        if (active) setError((e as Error).message);
+        if (isAbortError(e)) return;
+        if (active) setError(errorMessage(e));
+      } finally {
+        inFlight.current = false;
       }
     }
     void load();
@@ -91,6 +111,7 @@ export function OperationStatus() {
     document.addEventListener("visibilitychange", load);
     return () => {
       active = false;
+      controller.abort();
       clearInterval(timer);
       document.removeEventListener("visibilitychange", load);
     };
@@ -146,8 +167,10 @@ export function AuditLog() {
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [page, setPage] = useState<AuditPage>({ items: [], next_before: null });
+  const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const generation = useRef(0);
   const query = new URLSearchParams();
   if (action) query.set("action", action);
@@ -160,47 +183,75 @@ export function AuditLog() {
     invalid = true;
   }
   const search = query.toString();
-  async function load(before?: number) {
+
+  async function load(before?: number, signal?: AbortSignal) {
+    if (before && busyRef.current) return;
     const ticket = ++generation.current;
+    busyRef.current = true;
     setBusy(true);
     setError("");
     try {
+      const params = new URLSearchParams(search);
+      if (before) params.set("before", String(before));
+      const qs = params.toString();
       const value = await api<AuditPage>(
-        `/audit?${search}${before ? `&before=${before}` : ""}`,
+        qs ? `/audit?${qs}` : "/audit",
+        "GET",
+        undefined,
+        signal,
       );
-      if (ticket === generation.current)
+      if (ticket === generation.current) {
         setPage((old) =>
           before ? { ...value, items: [...old.items, ...value.items] } : value,
         );
+        setLoaded(true);
+      }
     } catch (e) {
-      if (ticket === generation.current) setError((e as Error).message);
+      if (isAbortError(e)) return;
+      if (ticket === generation.current) setError(errorMessage(e));
     } finally {
-      if (ticket === generation.current) setBusy(false);
+      if (ticket === generation.current) {
+        busyRef.current = false;
+        setBusy(false);
+      }
     }
   }
+
   useEffect(() => {
     setPage({ items: [], next_before: null });
+    setLoaded(false);
     if (invalid) {
       setError("请检查起止时间");
+      busyRef.current = false;
       setBusy(false);
       return;
     }
-    void load();
+    const controller = new AbortController();
+    void load(undefined, controller.signal);
     return () => {
       generation.current++;
+      controller.abort();
     };
   }, [search, invalid]);
+
   async function download() {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError("");
     try {
-      await downloadCsv(`/audit.csv?${search}`, "settlement-audit.csv");
+      await downloadCsv(
+        search ? `/audit.csv?${search}` : "/audit.csv",
+        "settlement-audit.csv",
+      );
     } catch (e) {
-      setError((e as Error).message);
+      setError(errorMessage(e));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
+
   return (
     <section aria-label="操作记录">
       <div className="audit-filters">
@@ -236,45 +287,51 @@ export function AuditLog() {
         </button>
       </div>
       <FormError error={error} />
-      {!!page.items.length && (
-        <div className="audit-list">
-          {page.items.map((a) => (
-            <div key={a.id}>
-              <div>
-                <strong>{actions[a.action] || a.action}</strong>
-                <span>{a.actor_name}</span>
-                {a.action === "edit_cycle" &&
-                  typeof a.payload.before?.cost_fen === "number" &&
-                  typeof a.payload.after?.cost_fen === "number" && (
-                    <b>
-                      {money(a.payload.before.cost_fen)} →{" "}
-                      {money(a.payload.after.cost_fen)}
-                    </b>
-                  )}
-                <details>
-                  <summary>
-                    记录内容
-                    <ChevronDown size={16} />
-                  </summary>
-                  <pre>{JSON.stringify(a.payload, null, 2)}</pre>
-                </details>
+      {busy && !loaded && !page.items.length ? (
+        <SkeletonList rows={4} />
+      ) : (
+        !!page.items.length && (
+          <div className="audit-list">
+            {page.items.map((a) => (
+              <div key={a.id}>
+                <div>
+                  <strong>{actions[a.action] || a.action}</strong>
+                  <span>{a.actor_name}</span>
+                  {a.action === "edit_cycle" &&
+                    typeof a.payload.before?.cost_fen === "number" &&
+                    typeof a.payload.after?.cost_fen === "number" && (
+                      <b>
+                        {money(a.payload.before.cost_fen)} →{" "}
+                        {money(a.payload.after.cost_fen)}
+                      </b>
+                    )}
+                  <details>
+                    <summary>
+                      记录内容
+                      <ChevronDown size={16} />
+                    </summary>
+                    <pre>{JSON.stringify(a.payload, null, 2)}</pre>
+                  </details>
+                </div>
+                <time>{date(a.created_at)}</time>
               </div>
-              <time>{date(a.created_at)}</time>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )
       )}
-      {!page.items.length && !busy && !error && <Empty text="暂无操作记录" />}
+      {loaded && !page.items.length && !busy && !error && (
+        <Empty text="暂无操作记录" />
+      )}
       {page.next_before && (
         <button
           className="button audit-more"
           disabled={busy}
-          onClick={() => load(page.next_before!)}
+          onClick={() => void load(page.next_before!)}
         >
           加载更多
         </button>
       )}
-      {busy && (
+      {busy && loaded && (
         <p className="muted" role="status">
           正在读取…
         </p>

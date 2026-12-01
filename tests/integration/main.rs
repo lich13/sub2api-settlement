@@ -1,0 +1,26 @@
+mod support;
+
+mod account_inventory;
+mod account_presentation;
+mod accurate_cost;
+mod backup_migrations;
+mod coverage_restart;
+mod golden_compat;
+mod incremental_sync;
+mod legacy_behavior;
+mod legacy_fixture;
+mod manual_billing;
+mod operations;
+mod payment_scope;
+mod properties;
+mod regressions;
+mod reminders;
+mod safety_boundaries;
+mod session_security;
+mod source_reconciliation;
+mod source_stream;
+mod unmatched_export;
+mod vendor_groups;
+mod vendor_migrations;
+mod vendor_safety;
+mod vendors;

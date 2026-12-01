@@ -63,7 +63,7 @@
 //! separately; this test binary exercises Service through isolated fixture-backed
 //! stores and never contacts the production source or ledger.
 
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 

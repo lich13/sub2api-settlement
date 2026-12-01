@@ -1,35 +1,34 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown } from "./Icons";
 import {
   api,
+  ApiError,
+  errorMessage,
   exportUnmatchedCsv,
   readCsvFile,
-  ApiError,
-  money,
-  costInput,
-  inputDate,
-  fromInput,
+} from "./api";
+import {
   amountPattern,
   billedMoney,
-} from "./api";
+  costInput,
+  fromInput,
+  inputDate,
+  money,
+} from "./format";
 import type {
+  BillMode,
+  BillPreview,
+  Calculation,
   Catalog,
   Cycle,
-  Calculation,
-  BillPreview,
-  BillMode,
   DeletionJob,
   VendorPeriod,
 } from "./types";
 import { useAutoPreview } from "./useAutoPreview";
-import { VendorBillPanel } from "./Vendors";
+import { VendorBillPanel } from "./VendorBillPanel";
 import { Modal, Select } from "./Modal";
-import {
-  Allocation,
-  AllocationRows,
-  FormError,
-  StartConfirmation,
-} from "./Forms";
+import { Allocation, AllocationRows, FormError } from "./ui";
+import { StartConfirmation } from "./StartConfirmation";
 
 function BillAllocation({
   cycle,
@@ -476,7 +475,7 @@ type SettlementPayload = {
   }[];
 };
 
-export function SettleForm({
+export const SettleForm = memo(function SettleForm({
   ids,
   expenseIds = [],
   expenseRevision = "",
@@ -486,7 +485,6 @@ export function SettleForm({
   catalog,
   done,
   close,
-  renewByDefault = false,
 }: {
   ids: number[];
   expenseIds?: number[];
@@ -497,7 +495,6 @@ export function SettleForm({
   catalog: Catalog;
   done: (message?: string) => void;
   close: () => void;
-  renewByDefault?: boolean;
 }) {
   const idSet = useMemo(() => new Set(ids), [ids]);
   const [end, setEnd] = useState(() => {
@@ -525,13 +522,13 @@ export function SettleForm({
   const [vendorRenew, setVendorRenew] = useState<
     Record<number, { cost: string; creditor_id: number }>
   >({});
-  const renewalDefaultsSet = useRef(false);
   const [deleteIds, setDeleteIds] = useState<number[]>([]);
   const [billDrafts, setBillDrafts] = useState<Record<string, boolean>>({});
   const hasBillDraft = Object.values(billDrafts).some(Boolean);
   const [pendingPayload, setPendingPayload] =
     useState<SettlementPayload | null>(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [error, setError] = useState("");
 
   function markEdited() {
@@ -550,6 +547,11 @@ export function SettleForm({
     [vendorPeriods, idSet],
   );
 
+  const cycleRevision = useMemo(
+    () => JSON.stringify(cycles.map((c) => [c.id, c.version])),
+    [cycles],
+  );
+
   const {
     preview,
     lastPreview: displayPreview,
@@ -561,58 +563,7 @@ export function SettleForm({
     expenseIds,
     end,
     paused: busy,
-    revision:
-      JSON.stringify(cycles.map((c) => [c.id, c.version])) +
-      expenseRevision +
-      scopedVendorRevision,
-    onResult(next) {
-      if (renewByDefault && !renewalDefaultsSet.current) {
-        const deletedCycleIds = new Set(
-          cycles.filter((x) => x.account_deleted).map((x) => x.id),
-        );
-        setRenew(
-          Object.fromEntries(
-            next.cycles
-              .filter(
-                (c) =>
-                  !c.cycle.account_deleted &&
-                  !deletedCycleIds.has(c.cycle.id) &&
-                  !c.cycle.vendor_period_id,
-              )
-              .map((c) => [
-                c.cycle.id,
-                {
-                  cost: costInput(c.cycle.cost_fen),
-                  creditor_id: c.cycle.creditor_id,
-                },
-              ]),
-          ),
-        );
-        setVendorRenew(
-          Object.fromEntries(
-            next.cycles
-              .filter(
-                (c) =>
-                  c.vendor_period &&
-                  !archivedVendorIds?.has(c.vendor_period.vendor_id) &&
-                  !vendorPeriods.some(
-                    (p) =>
-                      p.vendor_id === c.vendor_period!.vendor_id &&
-                      p.id > c.vendor_period!.id,
-                  ),
-              )
-              .map((c) => [
-                c.vendor_period!.id,
-                {
-                  cost: costInput(c.vendor_period!.cost_fen),
-                  creditor_id: c.vendor_period!.creditor_id,
-                },
-              ]),
-          ),
-        );
-        renewalDefaultsSet.current = true;
-      }
-    },
+    revision: cycleRevision + expenseRevision + scopedVendorRevision,
   });
 
   let cutoff = "";
@@ -626,71 +577,109 @@ export function SettleForm({
     () => new Map(catalog.accounts.map((a) => [a.id, a.name])),
     [catalog.accounts],
   );
-  const cycleMap = new Map<number, Cycle>();
-  for (const cycle of cycles) cycleMap.set(cycle.id, cycle);
-  for (const calculation of displayPreview?.cycles || []) {
-    const current = cycleMap.get(calculation.cycle.id);
-    if (!current || current.version <= calculation.cycle.version) {
-      cycleMap.set(
-        calculation.cycle.id,
-        current?.account_deleted || calculation.cycle.account_deleted != null
-          ? {
-              ...calculation.cycle,
-              account_deleted:
-                Boolean(calculation.cycle.account_deleted) ||
-                Boolean(current?.account_deleted),
-            }
-          : calculation.cycle,
-      );
-    }
-  }
-  for (const [id, cycle] of cycleMap) {
-    const name = catalogNameById.get(cycle.account_id);
-    if (name) cycleMap.set(id, { ...cycle, name });
-  }
-  const allCycles = [...cycleMap.values()];
-  const billCycles = allCycles.filter((c) => !c.vendor_period_id);
-  const cyclesByVendorPeriod = new Map<number, Cycle[]>();
-  for (const c of allCycles) {
-    if (c.vendor_period_id) {
-      let bucket = cyclesByVendorPeriod.get(c.vendor_period_id);
-      if (!bucket) {
-        bucket = [];
-        cyclesByVendorPeriod.set(c.vendor_period_id, bucket);
+  const cycleMap = useMemo(() => {
+    const map = new Map<number, Cycle>();
+    for (const cycle of cycles) map.set(cycle.id, cycle);
+    for (const calculation of displayPreview?.cycles || []) {
+      const current = map.get(calculation.cycle.id);
+      if (!current || current.version <= calculation.cycle.version) {
+        map.set(
+          calculation.cycle.id,
+          current?.account_deleted || calculation.cycle.account_deleted != null
+            ? {
+                ...calculation.cycle,
+                account_deleted:
+                  Boolean(calculation.cycle.account_deleted) ||
+                  Boolean(current?.account_deleted),
+              }
+            : calculation.cycle,
+        );
       }
-      bucket.push(c);
     }
-  }
-  const groupMap = new Map(
-    vendorPeriods
-      .filter((p) => p.members?.some((c) => idSet.has(c.id)))
-      .map((p) => [p.id, p]),
+    for (const [id, cycle] of map) {
+      const name = catalogNameById.get(cycle.account_id);
+      if (name) map.set(id, { ...cycle, name });
+    }
+    return map;
+  }, [cycles, displayPreview?.cycles, catalogNameById]);
+  const allCycles = useMemo(() => [...cycleMap.values()], [cycleMap]);
+  const billCycles = useMemo(
+    () => allCycles.filter((c) => !c.vendor_period_id),
+    [allCycles],
   );
-  for (const c of displayPreview?.cycles || []) {
-    if (
-      c.vendor_period &&
-      (!groupMap.has(c.vendor_period.id) ||
-        groupMap.get(c.vendor_period.id)!.version <= c.vendor_period.version)
-    ) {
-      groupMap.set(c.vendor_period.id, c.vendor_period);
+  const cyclesByVendorPeriod = useMemo(() => {
+    const map = new Map<number, Cycle[]>();
+    for (const c of allCycles) {
+      if (c.vendor_period_id) {
+        let bucket = map.get(c.vendor_period_id);
+        if (!bucket) {
+          bucket = [];
+          map.set(c.vendor_period_id, bucket);
+        }
+        bucket.push(c);
+      }
     }
-  }
-  const groups = [...groupMap.values()];
+    return map;
+  }, [allCycles]);
+  const groups = useMemo(() => {
+    const groupMap = new Map(
+      vendorPeriods
+        .filter((p) => p.members?.some((c) => idSet.has(c.id)))
+        .map((p) => [p.id, p]),
+    );
+    for (const c of displayPreview?.cycles || []) {
+      if (
+        c.vendor_period &&
+        (!groupMap.has(c.vendor_period.id) ||
+          groupMap.get(c.vendor_period.id)!.version <= c.vendor_period.version)
+      ) {
+        groupMap.set(c.vendor_period.id, c.vendor_period);
+      }
+    }
+    return [...groupMap.values()];
+  }, [vendorPeriods, idSet, displayPreview?.cycles]);
   const canRenewGroup = (g: VendorPeriod) =>
     !archivedVendorIds?.has(g.vendor_id) &&
     !vendorPeriods.some((p) => p.vendor_id === g.vendor_id && p.id > g.id);
-  const calculations = new Map(
-    (preview?.cycles || []).map((calculation) => [
-      calculation.cycle.id,
-      calculation,
-    ]),
+  const calculations = useMemo(
+    () =>
+      new Map(
+        (preview?.cycles || []).map((calculation) => [
+          calculation.cycle.id,
+          calculation,
+        ]),
+      ),
+    [preview?.cycles],
   );
-  const unconfirmedStarts = (displayPreview?.cycles || []).filter(
-    (c) =>
-      !c.cycle.vendor_period_id &&
-      !c.start_confirmed &&
-      (c.start_mode === "date_estimate" || c.start_mode === "minute_estimate"),
+  const unconfirmedStarts = useMemo(
+    () =>
+      (displayPreview?.cycles || []).filter(
+        (c) =>
+          !c.cycle.vendor_period_id &&
+          !c.start_confirmed &&
+          (c.start_mode === "date_estimate" ||
+            c.start_mode === "minute_estimate"),
+      ),
+    [displayPreview?.cycles],
   );
+  const batchTotal = useMemo(() => {
+    const itemCount = ids.length + expenseIds.length;
+    if (itemCount <= 1 || !displayPreview) return null;
+    const hasPending = displayPreview.cycles.some((c) => c.allocation_pending);
+    const cycleSum = displayPreview.cycles.reduce(
+      (sum, c) => sum + (c.bill?.billable_cost_fen ?? c.cycle.cost_fen ?? 0),
+      0,
+    );
+    const expenseSum = (displayPreview.expenses || []).reduce(
+      (sum, e) => sum + e.expense.cost_fen,
+      0,
+    );
+    return {
+      count: itemCount,
+      pending: hasPending,
+      totalFen: cycleSum + expenseSum,
+    };
+  }, [ids.length, expenseIds.length, displayPreview]);
 
   async function handleSubConfirmed() {
     setPendingPayload(null);
@@ -699,6 +688,7 @@ export function SettleForm({
   }
 
   async function settle() {
+    if (busyRef.current) return;
     if (hasBillDraft) {
       setError("请先预览并确认已修改的计费依据");
       return;
@@ -752,6 +742,7 @@ export function SettleForm({
       setError("没有可续费成员，请取消整组续费");
       return;
     }
+    busyRef.current = true;
     setBusy(true);
     setError("");
     try {
@@ -792,11 +783,12 @@ export function SettleForm({
               : undefined,
       );
     } catch (e) {
-      setError((e as Error).message);
+      setError(errorMessage(e));
       if (e instanceof ApiError && e.status < 500) {
         setPendingPayload(null);
       }
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
@@ -998,6 +990,21 @@ export function SettleForm({
                           }));
                         }}
                       >
+                        {!catalog.users.some(
+                          (u) =>
+                            u.id ===
+                            (vendorRenew[g.id]?.creditor_id ?? g.creditor_id),
+                        ) && (
+                          <option
+                            value={
+                              vendorRenew[g.id]?.creditor_id ?? g.creditor_id
+                            }
+                          >
+                            {g.creditor_name ||
+                              `用户 #${vendorRenew[g.id]?.creditor_id ?? g.creditor_id}`}
+                            （历史用户）
+                          </option>
+                        )}
                         {catalog.users.map((u) => (
                           <option key={u.id} value={u.id}>
                             {u.name}
@@ -1037,6 +1044,7 @@ export function SettleForm({
             return (
               <div key={c.cycle.id}>
                 <Allocation
+                  busy={loading}
                   value={{
                     ...c,
                     cycle: {
@@ -1045,9 +1053,11 @@ export function SettleForm({
                     },
                   }}
                 />
-                {c.start_warning && c.start_warning !== "周期起点未确认" && (
-                  <FormError error={c.start_warning} />
-                )}
+                {c.start_warning &&
+                  (c.start_confirmed !== false ||
+                    c.data_quality === "incomplete") && (
+                    <FormError error={c.start_warning} />
+                  )}
                 {c.cost_warning && <FormError error={c.cost_warning} />}
                 {isDeleted ? (
                   <p className="muted deletion-status">主站已删除</p>
@@ -1179,6 +1189,15 @@ export function SettleForm({
                           }));
                         }}
                       >
+                        {!catalog.users.some(
+                          (u) => u.id === renew[c.cycle.id].creditor_id,
+                        ) && (
+                          <option value={renew[c.cycle.id].creditor_id}>
+                            {c.cycle.creditor_name ||
+                              `用户 #${renew[c.cycle.id].creditor_id}`}
+                            （历史用户）
+                          </option>
+                        )}
                         {catalog.users.map((u) => (
                           <option key={u.id} value={u.id}>
                             {u.name}
@@ -1193,12 +1212,22 @@ export function SettleForm({
           })}
           {displayPreview?.expenses?.map((expense) => (
             <div key={expense.expense.id}>
-              <Allocation value={expense} />
+              <Allocation busy={loading} value={expense} />
             </div>
           ))}
         </fieldset>
         <div className="modal-footer">
           <FormError error={error} />
+          {batchTotal && (
+            <div className="settle-total-bar">
+              <span>本次合计 · {batchTotal.count} 项</span>
+              <strong className="amount">
+                {batchTotal.pending
+                  ? "含待拆分项"
+                  : money(batchTotal.totalFen)}
+              </strong>
+            </div>
+          )}
           <footer>
             <button
               type="button"
@@ -1228,4 +1257,6 @@ export function SettleForm({
       </div>
     </Modal>
   );
-}
+});
+
+export default SettleForm;

@@ -5,7 +5,7 @@ use crate::{
     time,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 const CSV_TOKENS: [&str; 4] = [
     "Input Tokens",
     "Output Tokens",
@@ -54,36 +54,40 @@ pub fn parse_csv_rows(input: &str) -> Result<Vec<BillRow>> {
     let idx_up_req = fields.get("Upstream Request ID").copied();
     let idx_tokens = CSV_TOKENS.map(|label| fields[label]);
     let mut rows = Vec::new();
-    for (index, r) in reader.records().enumerate() {
+    let mut record = csv::StringRecord::new();
+    let mut index = 0_usize;
+    loop {
         let line = index + 2;
-        let r = r.map_err(|_| Error::invalid(format!("CSV 第 {line} 行：列数不一致")))?;
-        let physical_line = r.position().map(|p| p.line() as usize).unwrap_or(line)
-            + r.iter()
-                .map(|s| s.bytes().filter(|b| *b == b'\n').count())
-                .sum::<usize>();
+        if !reader
+            .read_record(&mut record)
+            .map_err(|_| Error::invalid(format!("CSV 第 {line} 行：列数不一致")))?
+        {
+            break;
+        }
+        index += 1;
         let parse = || -> Result<BillRow> {
             if line > 50001 {
                 return Err(Error::invalid("CSV 最多支持 50000 条请求"));
             }
-            let amount = r.get(idx_cost).unwrap_or("").trim();
+            let amount = record.get(idx_cost).unwrap_or("").trim();
             if !valid_decimal_ascii(amount, 10, 18, true) {
                 return Err(Error::invalid("Billed Cost 必须为非负十进制金额"));
             }
-            let model = r.get(idx_model).unwrap_or("").trim();
+            let model = record.get(idx_model).unwrap_or("").trim();
             if model.is_empty() || (model.len() > 200 && model.chars().count() > 200) {
                 return Err(Error::invalid("Model 无效"));
             }
-            let raw_rid = idx_req.and_then(|i| r.get(i)).unwrap_or("");
+            let raw_rid = idx_req.and_then(|i| record.get(i)).unwrap_or("");
             let rid = if !raw_rid.is_empty() {
                 raw_rid.trim()
             } else {
-                idx_up_req.and_then(|i| r.get(i)).unwrap_or("").trim()
+                idx_up_req.and_then(|i| record.get(i)).unwrap_or("").trim()
             };
-            let created_at = time::instant(r.get(idx_time).unwrap_or("").trim())?;
+            let created_at = time::instant(record.get(idx_time).unwrap_or("").trim())?;
             let amount = Decimal::parse(amount)?.to_string();
             let mut tokens = [0_i64; 4];
             for ((label, col), out) in CSV_TOKENS.iter().zip(idx_tokens).zip(&mut tokens) {
-                let v = r.get(col).unwrap_or("").trim();
+                let v = record.get(col).unwrap_or("").trim();
                 if v.is_empty() || v.len() > 12 || !v.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(Error::invalid(format!("{label} 必须为非负整数")));
                 }
@@ -103,10 +107,14 @@ pub fn parse_csv_rows(input: &str) -> Result<Vec<BillRow>> {
                 row: line as i64,
             })
         };
-        rows.push(
-            parse()
-                .map_err(|e| Error::invalid(format!("CSV 第 {physical_line} 行：{}", e.message)))?,
-        );
+        rows.push(parse().map_err(|e| {
+            let physical_line = record.position().map(|p| p.line() as usize).unwrap_or(line)
+                + record
+                    .iter()
+                    .map(|s| s.bytes().filter(|b| *b == b'\n').count())
+                    .sum::<usize>();
+            Error::invalid(format!("CSV 第 {physical_line} 行：{}", e.message))
+        })?);
     }
     if rows.is_empty() {
         return Err(Error::invalid("CSV 没有请求记录"));
@@ -221,8 +229,30 @@ pub struct UsageRow {
 #[derive(Clone, Debug)]
 pub(crate) struct MatchedUsage {
     pub usage_id: i64,
+    pub root_id: i64,
     pub user_id: i64,
     pub amount: Decimal,
+}
+enum IdHits {
+    One(usize),
+    Many(Vec<usize>),
+}
+impl IdHits {
+    fn push(&mut self, idx: usize) {
+        match self {
+            Self::One(first) => {
+                let first = *first;
+                *self = Self::Many(vec![first, idx]);
+            }
+            Self::Many(list) => list.push(idx),
+        }
+    }
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::One(idx) => std::slice::from_ref(idx),
+            Self::Many(list) => list.as_slice(),
+        }
+    }
 }
 #[derive(serde::Serialize)]
 struct MatchedBillRowRef<'a> {
@@ -328,7 +358,10 @@ pub fn reconcile(
     end: &str,
     mode: &str,
 ) -> Result<Value> {
-    Ok(reconcile_core(rows, usage, details, start, end, mode, false, true, false)?.0)
+    Ok(reconcile_core(
+        rows, usage, details, start, end, mode, false, true, true, false,
+    )?
+    .0)
 }
 pub(crate) fn reconcile_summary(
     rows: &[BillRow],
@@ -337,8 +370,21 @@ pub(crate) fn reconcile_summary(
     start: &str,
     end: &str,
     mode: &str,
+    include_detail_rows: bool,
 ) -> Result<Value> {
-    Ok(reconcile_core(rows, usage, details, start, end, mode, false, false, false)?.0)
+    Ok(reconcile_core(
+        rows,
+        usage,
+        details,
+        start,
+        end,
+        mode,
+        false,
+        false,
+        include_detail_rows,
+        false,
+    )?
+    .0)
 }
 pub(crate) fn reconcile_compact(
     rows: &[BillRow],
@@ -347,8 +393,20 @@ pub(crate) fn reconcile_compact(
     start: &str,
     end: &str,
     mode: &str,
+    include_detail_rows: bool,
 ) -> Result<(Value, Vec<MatchedUsage>)> {
-    reconcile_core(rows, usage, details, start, end, mode, false, false, true)
+    reconcile_core(
+        rows,
+        usage,
+        details,
+        start,
+        end,
+        mode,
+        false,
+        false,
+        include_detail_rows,
+        true,
+    )
 }
 // Diagnostics are opt-in: legacy result serialization and billing digests stay unchanged.
 #[allow(clippy::too_many_arguments)]
@@ -361,6 +419,7 @@ pub(crate) fn reconcile_core(
     mode: &str,
     diagnostics: bool,
     include_matched_json: bool,
+    include_detail_rows: bool,
     collect_usages: bool,
 ) -> Result<(Value, Vec<MatchedUsage>)> {
     if !["proportional", "matched_only"].contains(&mode) {
@@ -386,11 +445,14 @@ pub(crate) fn reconcile_core(
             outside.push(r);
         }
     }
-    let mut by_id: HashMap<&str, Vec<usize>> = HashMap::with_capacity(usage.len());
+    let mut by_id: HashMap<&str, IdHits> = HashMap::with_capacity(usage.len());
     for (idx, local) in usage.iter().enumerate() {
         if let Some(detail) = details.get(&local.id) {
             for rid in detail.unique_request_ids() {
-                by_id.entry(rid).or_default().push(idx);
+                by_id
+                    .entry(rid)
+                    .and_modify(|hits| hits.push(idx))
+                    .or_insert(IdHits::One(idx));
             }
         }
     }
@@ -399,25 +461,39 @@ pub(crate) fn reconcile_core(
     let mut identified_count = 0_usize;
     for (r, _) in &included {
         if let Some(g) = by_id.get(r.request_id.as_str()) {
-            identified.push(Some(g.as_slice()));
+            let slice = g.as_slice();
+            identified.push(Some(slice));
             identified_count += 1;
-            for &u in g {
+            for &u in slice {
                 id_uses[u] += 1;
             }
         } else {
             identified.push(None);
         }
     }
-    let mut fallback: Vec<Vec<usize>> = vec![Vec::new(); included.len()];
-    let mut fallback_uses = vec![0_u32; usage.len()];
+    let mut fallback: Vec<Vec<usize>> = Vec::new();
+    let mut fallback_uses: Vec<u32> = Vec::new();
     if identified_count < included.len() {
+        fallback.resize_with(included.len(), Vec::new);
+        fallback_uses.resize(usage.len(), 0);
         let mut reserved = vec![false; usage.len()];
         for g in identified.iter().flatten() {
             if g.len() == 1 && id_uses[g[0]] == 1 {
                 reserved[g[0]] = true;
             }
         }
-        let mut by_tokens: HashMap<Signature<'_>, Vec<(i64, usize)>> = HashMap::new();
+        let mut needed_sigs: HashSet<Signature<'_>> =
+            HashSet::with_capacity(included.len() - identified_count);
+        for (i, (r, _)) in included.iter().enumerate() {
+            if identified[i].is_none() {
+                needed_sigs.insert(Signature {
+                    model: &r.model,
+                    tokens: r.tokens(),
+                });
+            }
+        }
+        let mut by_tokens: HashMap<Signature<'_>, Vec<(i64, usize)>> =
+            HashMap::with_capacity(needed_sigs.len());
         for (idx, local) in usage.iter().enumerate() {
             if reserved[idx] {
                 continue;
@@ -428,12 +504,21 @@ pub(crate) fn reconcile_core(
             let Some(tokens) = detail.tokens() else {
                 continue;
             };
-            let stamp = time::timestamp_micros(time::parse(&local.created_at)?);
+            let mut parsed_stamp: Option<i64> = None;
             for model in detail.unique_models() {
-                by_tokens
-                    .entry(Signature { model, tokens })
-                    .or_default()
-                    .push((stamp, idx));
+                let sig = Signature { model, tokens };
+                if !needed_sigs.contains(&sig) {
+                    continue;
+                }
+                let stamp = match parsed_stamp {
+                    Some(s) => s,
+                    None => {
+                        let s = time::timestamp_micros(time::parse(&local.created_at)?);
+                        parsed_stamp = Some(s);
+                        s
+                    }
+                };
+                by_tokens.entry(sig).or_default().push((stamp, idx));
             }
         }
         for group in by_tokens.values_mut() {
@@ -443,13 +528,13 @@ pub(crate) fn reconcile_core(
             if identified[i].is_some() {
                 continue;
             }
-            let stamp = time::timestamp_micros(time::parse(&r.created_at)?);
             if let Some(group) = by_tokens.get(&Signature {
                 model: &r.model,
                 tokens: r.tokens(),
             }) {
+                let stamp = time::timestamp_micros(time::parse(&r.created_at)?);
                 let lo = group.partition_point(|(t, _)| *t < stamp - 5_000_000);
-                let hi = group.partition_point(|(t, _)| *t <= stamp + 5_000_000);
+                let hi = lo + group[lo..].partition_point(|(t, _)| *t <= stamp + 5_000_000);
                 let found = &mut fallback[i];
                 for &(_, u) in &group[lo..hi] {
                     found.push(u);
@@ -484,6 +569,7 @@ pub(crate) fn reconcile_core(
             if collect_usages {
                 matched_usages.push(MatchedUsage {
                     usage_id: local.id,
+                    root_id: local.root_id,
                     user_id: local.user_id,
                     amount: amt,
                 });
@@ -549,7 +635,6 @@ pub(crate) fn reconcile_core(
         .into_iter()
         .map(|(k, v)| (k, Value::String(v)))
         .collect();
-    let unmatched_value = serde_json::to_value(&unmatched_refs)?;
     let mut result = json!({
         "total": total_str,
         "cost_fen": cost,
@@ -561,15 +646,17 @@ pub(crate) fn reconcile_core(
         "outside_amount": outside_amount_str,
         "local_unmatched_count": local_unmatched_count,
         "weights": weight_values,
-        "outside": outside,
         "record_count": record_count,
-        "unmatched": unmatched_value,
         "digest": bill_digest,
         "allocation_mode": mode,
         "rules_version": if is_matched_only { 2 } else { 1 },
         "billable_cost_fen": if is_matched_only { matched_amount.fen_half_up()? } else { cost },
         "excluded_amount": if is_matched_only { unmatched_amount } else { "0".to_owned() },
     });
+    if include_detail_rows {
+        result["outside"] = serde_json::to_value(&outside)?;
+        result["unmatched"] = serde_json::to_value(&unmatched_refs)?;
+    }
     if include_matched_json {
         result["matched"] = serde_json::to_value(&matched_refs)?;
     }
@@ -702,6 +789,7 @@ mod tests {
             true,
             true,
             true,
+            true,
         )
         .expect("reconcile mixed fallback cases");
         assert_eq!(res["matched_count"], 2);
@@ -801,12 +889,20 @@ mod tests {
         for mode in ["proportional", "matched_only"] {
             let full = reconcile(&rows, &usage, &details, start, end, mode).unwrap();
             let (compact, matched_usages) =
-                reconcile_compact(&rows, &usage, &details, start, end, mode).unwrap();
+                reconcile_compact(&rows, &usage, &details, start, end, mode, true).unwrap();
+            let (lean, lean_usages) =
+                reconcile_compact(&rows, &usage, &details, start, end, mode, false).unwrap();
             assert!(compact.get("matched").is_none());
+            assert!(lean.get("unmatched").is_none());
+            assert!(lean.get("outside").is_none());
+            assert_eq!(lean["digest"], full["digest"], "mode={mode}");
+            assert_eq!(lean_usages.len(), 2);
             assert_eq!(matched_usages.len(), 2);
             assert_eq!(matched_usages[0].usage_id, 11);
+            assert_eq!(matched_usages[0].root_id, 1);
             assert_eq!(matched_usages[0].user_id, 100);
             assert_eq!(matched_usages[1].usage_id, 12);
+            assert_eq!(matched_usages[1].root_id, 1);
             assert_eq!(matched_usages[1].user_id, 2);
 
             let mut expected_pre_merge = crate::json::without(

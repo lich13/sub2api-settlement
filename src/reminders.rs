@@ -19,7 +19,9 @@ impl ReminderConfig {
     pub fn new(url: &str, secret: &str, hour: u32, test: bool) -> Result<Self> {
         let url = reqwest::Url::parse(url).map_err(|_| Error::invalid("提醒 Webhook 地址无效"))?;
         let loopback = url.host_str().is_some_and(|h| {
-            h.parse::<std::net::IpAddr>()
+            h.trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback())
         });
         if !(url.scheme() == "https" || (test && url.scheme() == "http" && loopback))
@@ -110,7 +112,23 @@ impl Reminders {
             let day = time::format_date(local.date());
             let cutoff = time::format(now - time::Duration::hours(24));
             let mut db = app.service.store.read().await?;
-            let pairs=store::all(&mut db,"SELECT min(payer_id,creditor_id) AS a,max(payer_id,creditor_id) AS b FROM orders WHERE status='pending' GROUP BY a,b HAVING min(created_at)<=?",&[json!(cutoff)]).await?;
+            let pairs = store::all(
+                &mut db,
+                "SELECT min(o.payer_id,o.creditor_id) AS a,max(o.payer_id,o.creditor_id) AS b \
+                 FROM orders o \
+                 WHERE o.status='pending' AND o.amount_fen>0 \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM rust_reminders r \
+                     WHERE r.user_a=min(o.payer_id,o.creditor_id) \
+                       AND r.user_b=max(o.payer_id,o.creditor_id) \
+                       AND r.reminder_day=? \
+                   ) \
+                 GROUP BY a,b \
+                 HAVING min(o.created_at)<=? \
+                   AND SUM(CASE WHEN o.payer_id<o.creditor_id THEN o.amount_fen ELSE -o.amount_fen END)!=0",
+                &[json!(day), json!(cutoff)],
+            )
+            .await?;
             drop(db);
             for pair in pairs {
                 let (a, b) = (int(&pair, "a"), int(&pair, "b"));

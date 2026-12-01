@@ -419,12 +419,13 @@ pub async fn start(options: &Options, override_source: Option<Value>) -> Result<
             .with_graceful_shutdown(wait_stop(stop))
             .await;
     }));
+    app.service.inventory.set_background_running(true);
     let worker = app.clone();
     let stop = cancel_rx;
     tasks.push(tokio::spawn(async move {
         loop {
             tokio::select! { _=wait_stop(stop.clone())=>break, _=worker.deletion_wake.notified()=>{}, _=tokio::time::sleep(Duration::from_secs(5))=>{} }
-            let _=worker.service.inventory.refresh(false).await;
+            let _=worker.service.inventory.refresh_background().await;
             let _=worker.pending_deletions().await;
             let _=worker.service.sync(false).await;
         }

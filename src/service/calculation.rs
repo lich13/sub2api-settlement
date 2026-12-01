@@ -7,25 +7,48 @@ use crate::{
     store::{all, exec},
 };
 use num_bigint::BigInt;
-use num_rational::BigRational;
-use num_traits::{One, Zero};
 
 fn multiplier(cost_fen: i64, consumption: Option<&str>) -> Option<String> {
     let total = Decimal::parse(consumption?).ok()?;
     if cost_fen < 0 || !total.positive() {
         return None;
     }
-    let scaled = BigRational::from_integer(BigInt::from(cost_fen) * 100) / total.rational();
-    if scaled > BigRational::zero() && scaled < BigRational::one() {
+    if cost_fen == 0 {
+        return Some("0.0000".into());
+    }
+    let scale = total.scale();
+    let coeff = total.coeff_bigint();
+    let (num, den) = if scale >= 0 {
+        (
+            BigInt::from(cost_fen) * 100u8 * BigInt::from(10u8).pow(scale as u32),
+            coeff,
+        )
+    } else {
+        (
+            BigInt::from(cost_fen) * 100u8,
+            coeff * BigInt::from(10u8).pow((-scale) as u32),
+        )
+    };
+    if num < den {
         return Some("<0.0001".into());
     }
-    let rounded = (scaled + BigRational::new(BigInt::one(), BigInt::from(2)))
-        .floor()
-        .to_integer();
+    let rounded = (&num * 2u8 + &den) / (&den * 2u8);
     let digits = rounded.to_string();
     let digits = format!("{digits:0>5}");
     let split = digits.len() - 4;
     Some(format!("{}.{}", &digits[..split], &digits[split..]))
+}
+
+#[derive(serde::Deserialize)]
+struct BillPreviewPrepared {
+    result: Value,
+    rows: Vec<BillRow>,
+}
+
+#[derive(serde::Deserialize)]
+struct BillPreviewConfirm {
+    result: Value,
+    rows: Box<serde_json::value::RawValue>,
 }
 
 impl Service {
@@ -109,6 +132,20 @@ impl Service {
         Self::apply_names(&mut shares, names);
         Ok((total, shares))
     }
+    fn total_consumption_only<'a>(rows: impl Iterator<Item = (i64, &'a str)>) -> Result<Decimal> {
+        let mut weights: BTreeMap<i64, Decimal> = BTreeMap::new();
+        for (user_id, amount) in rows {
+            let weight = weights.entry(user_id).or_insert_with(Decimal::zero);
+            weight.add_str(amount)?;
+            weight.round_in_place(60);
+        }
+        let mut total = Decimal::zero();
+        for weight in weights.values() {
+            total.add(weight);
+            total.round_in_place(60);
+        }
+        Ok(total)
+    }
     fn consumption_allocations<'a>(
         rows: impl Iterator<Item = (i64, &'a str)>,
         c: &Value,
@@ -151,89 +188,180 @@ impl Service {
             calc["start_warning"] = json!("周期起点未确认");
         }
     }
+    fn hydrate_cached_cycle(mut cached: Value, end: &str, names: &BTreeMap<i64, String>) -> Value {
+        if cached.get("end").is_some() {
+            cached["end"] = json!(end);
+        }
+        Self::apply_names(&mut cached["allocations"], names);
+        cached
+    }
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn overview_calculation_with_names(
         &self,
         db: &mut Db,
         c: &Value,
         end: &str,
+        fixed_end: bool,
+        root_version: i64,
+        has_gap: bool,
         names: &Arc<BTreeMap<i64, String>>,
     ) -> Result<Value> {
-        if !c["manual_basis_id"].is_null()
-            || !c["vendor_period_id"].is_null()
-            || (c["cost_source"] == "upstream_bill" && int(c, "bill_import_id") != 0)
-        {
-            return self.calculate_with_names(db, c, end, names.clone()).await;
-        }
-        let permit = self
-            .cpu
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::unavailable())?;
-        // Stream (user_id, amount) directly into per-user Decimal weights without
-        // materializing a multi-megabyte Vec<(i64, String)> per open cycle.
-        use futures_util::TryStreamExt;
-        use sqlx::Row;
-        let mut weights: BTreeMap<i64, Decimal> = BTreeMap::new();
-        let mut record_count = 0_usize;
-        let mut high_precision = false;
-        {
-            let mut stream = sqlx::query(
-                "SELECT user_id,amount FROM usage WHERE root_id=? AND created_at>=? AND created_at<?",
-            )
-            .bind(int(c, "account_id"))
-            .bind(text(c, "start"))
-            .bind(end)
-            .fetch(&mut *db);
-            while let Some(row) = stream.try_next().await? {
-                let user_id: i64 = row.try_get(0)?;
-                let amount: &str = row.try_get(1)?;
-                let weight = weights.entry(user_id).or_insert_with(Decimal::zero);
-                weight.add_str(amount)?;
-                if weight.coefficient.bits() > 180 {
-                    high_precision = true;
-                }
-                weight.round_in_place(60);
-                record_count += 1;
-            }
-        }
-        if high_precision {
-            weights.clear();
-            record_count = 0;
-            let mut stream = sqlx::query(
-                "SELECT user_id,amount FROM usage WHERE root_id=? AND created_at>=? AND created_at<? ORDER BY id",
-            )
-            .bind(int(c, "account_id"))
-            .bind(text(c, "start"))
-            .bind(end)
-            .fetch(&mut *db);
-            while let Some(row) = stream.try_next().await? {
-                let user_id: i64 = row.try_get(0)?;
-                let amount: &str = row.try_get(1)?;
-                let weight = weights.entry(user_id).or_insert_with(Decimal::zero);
-                weight.add_str(amount)?;
-                weight.round_in_place(60);
-                record_count += 1;
-            }
-        }
-        let c = c.clone();
-        let names = names.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let (total, shares) = Self::finish_consumption_allocations(&weights, &c, &names)?;
-            let confirmed = c
+        let cid = int(c, "id");
+        let cache_key = CycleCacheKey {
+            cycle_version: int(c, "version"),
+            root_version,
+            cost_fen: int(c, "cost_fen"),
+            creditor_id: int(c, "creditor_id"),
+            start: text(c, "start").to_owned(),
+            cost_source: text(c, "cost_source").to_owned(),
+            cost_kind: text(c, "cost_kind").to_owned(),
+            start_confirmed: c
                 .get("start_confirmed")
-                .map(|_| flag(&c, "start_confirmed"))
-                .unwrap_or(true);
-            let mut result = json!({"total_consumption":total.to_string(),"allocations":shares,"record_count":record_count,"can_settle":confirmed});
-            if c.get("cost_kind").is_some_and(|kind| kind != "exact") {
-                result["can_settle"] = json!(false);
-                result["cost_warning"] = json!("请先确认准确成本或导入上游账单");
+                .map(|_| flag(c, "start_confirmed"))
+                .unwrap_or(true),
+            bill_import_id: int(c, "bill_import_id"),
+            manual_basis_id: int(c, "manual_basis_id"),
+            bill_end: c["bill_end"].as_str().map(str::to_owned),
+            bill_digest: c["bill_digest"].as_str().map(str::to_owned),
+            bill_allocation_mode: c["bill_allocation_mode"]
+                .as_str()
+                .unwrap_or("proportional")
+                .to_owned(),
+            bill_difference_confirmed: flag(c, "bill_difference_confirmed"),
+            has_gap,
+        };
+        let guard = loop {
+            match OverviewCalcCache::begin_cycle(
+                &self.overview_cache,
+                cid,
+                &cache_key,
+                end,
+                fixed_end,
+            ) {
+                OverviewCacheLookup::Hit(cached) => {
+                    return Ok(Self::hydrate_cached_cycle(cached, end, names));
+                }
+                OverviewCacheLookup::Wait(rx) => {
+                    if let Some(cached) = wait_inflight(rx, fixed_end, end).await? {
+                        return Ok(Self::hydrate_cached_cycle(cached, end, names));
+                    }
+                }
+                OverviewCacheLookup::Compute(guard) => break guard,
             }
-            Ok(result)
-        })
-        .await
-        .map_err(|_| Error::unavailable())?
+        };
+        let computed: Result<(Option<String>, Option<String>, Value)> = async {
+            let (prev_usage_at, next_usage_at) = if fixed_end {
+                (None, None)
+            } else {
+                sqlx::query_as::<_, (Option<String>, Option<String>)>(
+                    "SELECT (SELECT created_at FROM usage WHERE root_id=? AND created_at<? ORDER BY created_at DESC LIMIT 1), \
+                            (SELECT created_at FROM usage WHERE root_id=? AND created_at>=? ORDER BY created_at LIMIT 1)",
+                )
+                .bind(int(c, "account_id"))
+                .bind(end)
+                .bind(int(c, "account_id"))
+                .bind(end)
+                .fetch_one(&mut *db)
+                .await?
+            };
+            let result = if !c["manual_basis_id"].is_null()
+                || !c["vendor_period_id"].is_null()
+                || (c["cost_source"] == "upstream_bill" && int(c, "bill_import_id") != 0)
+            {
+                self.calculate_with_names(db, c, end, names.clone()).await?
+            } else {
+                let permit = self
+                    .cpu
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Error::unavailable())?;
+                // Stream (user_id, amount) directly into per-user Decimal weights without
+                // materializing a multi-megabyte Vec<(i64, String)> per open cycle.
+                use futures_util::TryStreamExt;
+                use sqlx::Row;
+                let mut weights: BTreeMap<i64, Decimal> = BTreeMap::new();
+                let mut record_count = 0_usize;
+                let mut high_precision = false;
+                {
+                    let mut stream = sqlx::query(
+                        "SELECT user_id,amount FROM usage WHERE root_id=? AND created_at>=? AND created_at<?",
+                    )
+                    .bind(int(c, "account_id"))
+                    .bind(text(c, "start"))
+                    .bind(end)
+                    .fetch(&mut *db);
+                    while let Some(row) = stream.try_next().await? {
+                        let user_id: i64 = row.try_get(0)?;
+                        let amount: &str = row.try_get(1)?;
+                        let weight = weights.entry(user_id).or_insert_with(Decimal::zero);
+                        weight.add_str(amount)?;
+                        if weight.bit_len() > 180 {
+                            high_precision = true;
+                        }
+                        weight.round_in_place(60);
+                        record_count += 1;
+                    }
+                }
+                if high_precision {
+                    weights.clear();
+                    record_count = 0;
+                    let mut stream = sqlx::query(
+                        "SELECT user_id,amount FROM usage WHERE root_id=? AND created_at>=? AND created_at<? ORDER BY id",
+                    )
+                    .bind(int(c, "account_id"))
+                    .bind(text(c, "start"))
+                    .bind(end)
+                    .fetch(&mut *db);
+                    while let Some(row) = stream.try_next().await? {
+                        let user_id: i64 = row.try_get(0)?;
+                        let amount: &str = row.try_get(1)?;
+                        let weight = weights.entry(user_id).or_insert_with(Decimal::zero);
+                        weight.add_str(amount)?;
+                        weight.round_in_place(60);
+                        record_count += 1;
+                    }
+                }
+                let c = c.clone();
+                let names = names.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let (total, shares) = Self::finish_consumption_allocations(&weights, &c, &names)?;
+                    let confirmed = c
+                        .get("start_confirmed")
+                        .map(|_| flag(&c, "start_confirmed"))
+                        .unwrap_or(true);
+                    let mut result = json!({"total_consumption":total.to_string(),"allocations":shares,"record_count":record_count,"can_settle":confirmed});
+                    if c.get("cost_kind").is_some_and(|kind| kind != "exact") {
+                        result["can_settle"] = json!(false);
+                        result["cost_warning"] = json!("请先确认准确成本或导入上游账单");
+                    }
+                    Ok::<_, Error>(result)
+                })
+                .await
+                .map_err(|_| Error::unavailable())??
+            };
+            Ok((prev_usage_at, next_usage_at, result))
+        }
+        .await;
+        match computed {
+            Ok((prev_usage_at, next_usage_at, result)) => {
+                guard.complete_cycle(
+                    cid,
+                    cache_key,
+                    fixed_end,
+                    end.to_owned(),
+                    prev_usage_at,
+                    next_usage_at,
+                    result.clone(),
+                );
+                Ok(result)
+            }
+            Err(err) => {
+                guard.fail(&err);
+                Err(err)
+            }
+        }
     }
     pub(super) async fn usage(db: &mut Db, c: &Value, end: &str) -> Result<Vec<UsageRow>> {
         use futures_util::TryStreamExt;
@@ -271,13 +399,92 @@ impl Service {
         }
         Ok(details)
     }
-    pub async fn calculation(&self, db: &mut Db, c: &Value, end: &str) -> Result<Value> {
-        let names = Self::names(db).await?;
-        self.calculate_inner(db, c, end, true, names).await
+    pub(super) async fn cycle_digest(&self, db: &mut Db, c: &Value, end: &str) -> Result<String> {
+        let permit = self
+            .cpu
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::unavailable())?;
+        let rows = Self::usage(db, c, end).await?;
+        let bill = if c["cost_source"] == "upstream_bill" && int(c, "bill_import_id") != 0 {
+            Some(
+                one(
+                    db,
+                    "SELECT rows,file_hash FROM bill_imports WHERE id=? AND cycle_id=?",
+                    &[c["bill_import_id"].clone(), c["id"].clone()],
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let manual = Self::manual_config(db, c).await?;
+        let details = if bill.is_some() || manual.is_some() {
+            Self::details(db, c, end).await?
+        } else {
+            BTreeMap::new()
+        };
+        let c = c.clone();
+        let end = end.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let row_digest = digest(&rows);
+            if bill.is_some() || manual.is_some() {
+                let mut bill = bill.unwrap_or(json!({"rows":"[]"}));
+                let raw_rows = bill
+                    .as_object_mut()
+                    .and_then(|o| o.remove("rows"))
+                    .and_then(|v| match v {
+                        Value::String(s) => Some(s),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "[]".to_owned());
+                let bill_rows: Vec<BillRow> = serde_json::from_str(&raw_rows)?;
+                drop(raw_rows);
+                let mode = c["bill_allocation_mode"].as_str().unwrap_or("proportional");
+                let resolved = if let Some(config) = &manual {
+                    crate::manual_billing::reconcile_compact(
+                        &bill_rows,
+                        &rows,
+                        &details,
+                        text(&c, "start"),
+                        &end,
+                        mode,
+                        config,
+                        &[int(&c, "account_id")],
+                        false,
+                    )?
+                    .0
+                } else {
+                    billing::reconcile_summary(
+                        &bill_rows,
+                        &rows,
+                        &details,
+                        text(&c, "start"),
+                        &end,
+                        mode,
+                        false,
+                    )?
+                };
+                drop(details);
+                drop(bill_rows);
+                drop(rows);
+                Ok(digest(&json!([
+                    row_digest,
+                    resolved["digest"],
+                    bill["file_hash"]
+                ])))
+            } else {
+                Ok(row_digest)
+            }
+        })
+        .await
+        .map_err(|_| Error::unavailable())?
     }
     pub async fn preview_calculation(&self, db: &mut Db, c: &Value, end: &str) -> Result<Value> {
         let names = Self::names(db).await?;
-        self.calculate_inner(db, c, end, false, names).await
+        self.calculate_inner(db, c, end, names).await
     }
     pub(super) async fn calculate_with_names(
         &self,
@@ -286,19 +493,18 @@ impl Service {
         end: &str,
         names: Arc<BTreeMap<i64, String>>,
     ) -> Result<Value> {
-        self.calculate_inner(db, c, end, false, names).await
+        self.calculate_inner(db, c, end, names).await
     }
     async fn calculate_inner(
         &self,
         db: &mut Db,
         c: &Value,
         end: &str,
-        for_settlement: bool,
         names: Arc<BTreeMap<i64, String>>,
     ) -> Result<Value> {
         if let Some(pid) = c["vendor_period_id"].as_i64() {
             let group = self
-                .vendor_calculation_with_names(db, pid, end, for_settlement, names)
+                .vendor_calculation_with_names(db, pid, end, false, names)
                 .await?;
             return array(&group["calculations"])
                 .iter()
@@ -318,7 +524,7 @@ impl Service {
             Some(
                 one(
                     db,
-                    "SELECT * FROM bill_imports WHERE id=? AND cycle_id=?",
+                    "SELECT id,file_name,file_hash,rows FROM bill_imports WHERE id=? AND cycle_id=?",
                     &[c["bill_import_id"].clone(), c["id"].clone()],
                 )
                 .await?,
@@ -336,11 +542,21 @@ impl Service {
         let end = end.to_owned();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let (total, shares) = Self::consumption_allocations(
-                rows.iter().map(|r| (r.user_id, r.amount.as_str())),
-                &c,
-                &names,
-            )?;
+            let has_override = bill.is_some() || manual.is_some();
+            let (total, shares) = if has_override {
+                (
+                    Self::total_consumption_only(
+                        rows.iter().map(|r| (r.user_id, r.amount.as_str())),
+                    )?,
+                    Value::Array(Vec::new()),
+                )
+            } else {
+                Self::consumption_allocations(
+                    rows.iter().map(|r| (r.user_id, r.amount.as_str())),
+                    &c,
+                    &names,
+                )?
+            };
             let row_digest = digest(&rows);
             let confirmed = c
                 .get("start_confirmed")
@@ -363,9 +579,18 @@ impl Service {
                 result["can_settle"] = json!(false);
                 result["cost_warning"] = json!("请先确认准确成本或导入上游账单");
             }
-            if bill.is_some() || manual.is_some() {
-                let bill = bill.unwrap_or(json!({"rows":"[]"}));
-                let bill_rows: Vec<BillRow> = serde_json::from_str(text(&bill, "rows"))?;
+            if has_override {
+                let mut bill = bill.unwrap_or(json!({"rows":"[]"}));
+                let raw_rows = bill
+                    .as_object_mut()
+                    .and_then(|o| o.remove("rows"))
+                    .and_then(|v| match v {
+                        Value::String(s) => Some(s),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "[]".to_owned());
+                let bill_rows: Vec<BillRow> = serde_json::from_str(&raw_rows)?;
+                drop(raw_rows);
                 let mode = c["bill_allocation_mode"].as_str().unwrap_or("proportional");
                 let resolved = if let Some(config) = &manual {
                     crate::manual_billing::reconcile_compact(
@@ -377,6 +602,7 @@ impl Service {
                         mode,
                         config,
                         &[int(&c, "account_id")],
+                        false,
                     )?
                     .0
                 } else {
@@ -387,8 +613,12 @@ impl Service {
                         text(&c, "start"),
                         &end,
                         mode,
+                        false,
                     )?
                 };
+                drop(details);
+                drop(bill_rows);
+                drop(rows);
                 let mut allocations = bill_allocations(&resolved, int(&c, "creditor_id"))?;
                 Self::apply_names(&mut allocations, &names);
                 result["allocations"] = allocations;
@@ -439,10 +669,6 @@ impl Service {
         })
         .await
         .map_err(|_| Error::unavailable())?
-    }
-    pub async fn expense_calculation(&self, db: &mut Db, e: &Value) -> Result<Value> {
-        let names = Self::names(db).await?;
-        Self::expense_calculation_with_names(e, &names)
     }
     pub(super) fn expense_calculation_with_names(
         e: &Value,
@@ -624,17 +850,26 @@ impl Service {
             ));
             cycles.push(calc);
         }
-        for eid in expense_ids {
-            let e = one(
+        if !expense_ids.is_empty() {
+            let expense_rows: BTreeMap<i64, Value> = all(
                 &mut db,
-                "SELECT * FROM expenses WHERE id=?",
-                std::slice::from_ref(eid),
+                "SELECT * FROM expenses WHERE id IN (SELECT value FROM json_each(?))",
+                &[Value::String(dumps(expense_ids))],
             )
-            .await?;
-            if e["status"] != "open" {
-                return Err(Error::conflict("固定费用已出单，请刷新"));
+            .await?
+            .into_iter()
+            .map(|e| (int(&e, "id"), e))
+            .collect();
+            for eid in expense_ids {
+                let e = eid
+                    .as_i64()
+                    .and_then(|id| expense_rows.get(&id))
+                    .ok_or_else(|| Error::new(404, "记录不存在"))?;
+                if e["status"] != "open" {
+                    return Err(Error::conflict("固定费用已出单，请刷新"));
+                }
+                expenses.push(Self::expense_calculation_with_names(e, &names)?);
             }
-            expenses.push(Self::expense_calculation_with_names(&e, &names)?);
         }
         db.commit().await?;
         let payload = dumps(&cycles.iter().chain(expenses.iter()).collect::<Vec<_>>());
@@ -669,15 +904,25 @@ impl Service {
                 }
             }
         }
-        for calc in &expenses {
-            let e = one(
+        if !expenses.is_empty() {
+            let check_eids: Vec<i64> = expenses.iter().map(|c| int(&c["expense"], "id")).collect();
+            let current_expenses: BTreeMap<i64, i64> = all(
                 &mut write,
-                "SELECT version FROM expenses WHERE id=?",
-                &[calc["expense"]["id"].clone()],
+                "SELECT id,version FROM expenses WHERE id IN (SELECT value FROM json_each(?))",
+                &[Value::String(dumps(&check_eids))],
             )
-            .await?;
-            if e["version"] != calc["expense"]["version"] {
-                return Err(Error::conflict("固定费用已修改，请重新预览"));
+            .await?
+            .into_iter()
+            .map(|r| (int(&r, "id"), int(&r, "version")))
+            .collect();
+            for calc in &expenses {
+                let eid = int(&calc["expense"], "id");
+                let Some(&cur_v) = current_expenses.get(&eid) else {
+                    return Err(Error::new(404, "记录不存在"));
+                };
+                if cur_v != int(&calc["expense"], "version") {
+                    return Err(Error::conflict("固定费用已修改，请重新预览"));
+                }
             }
         }
         let id = uuid::Uuid::new_v4().simple().to_string();
@@ -754,21 +999,35 @@ impl Service {
         };
         let rows = Arc::new(rows);
         let revision = store::revision(&mut db, int(&c, "account_id")).await?;
-        let mut result = self
-            .reconcile_db(
-                &mut db,
-                &c,
-                &end,
-                rows.clone(),
-                data["allocation_mode"]
-                    .as_str()
-                    .unwrap_or(c["bill_allocation_mode"].as_str().unwrap_or("proportional")),
-            )
-            .await?;
         let gap = Self::coverage_error(&mut db, &c, &end).await?;
+        let mode = data["allocation_mode"]
+            .as_str()
+            .unwrap_or(c["bill_allocation_mode"].as_str().unwrap_or("proportional"))
+            .to_owned();
+        let permit = self
+            .cpu
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::unavailable())?;
+        let usage = Self::usage(&mut db, &c, &end).await?;
+        let details = Self::details(&mut db, &c, &end).await?;
+        let names = Self::names(&mut db).await?;
+        db.commit().await?;
+        let mut result = Self::run_reconcile_cpu(
+            permit,
+            &c,
+            &end,
+            rows.clone(),
+            usage,
+            details,
+            names,
+            mode,
+            true,
+        )
+        .await?;
         let metadata = json!({"file_name":file_name,"file_hash":file_hash,"end":end,"version":c["version"],"difference_required":result["allocation_mode"]=="proportional"&&(int(&result,"unmatched_count")!=0||gap.is_some()),"coverage_warning":gap,"can_confirm":Decimal::parse(text(&result,"matched_amount"))?.positive()});
         result = merge(result, metadata);
-        db.commit().await?;
         #[derive(serde::Serialize)]
         struct Payload<'a> {
             result: &'a Value,
@@ -778,6 +1037,7 @@ impl Service {
             result: &result,
             rows: &rows,
         });
+        drop(rows);
         let id = uuid::Uuid::new_v4().simple().to_string();
         let mut db = self.store.write().await?;
         let current = one(
@@ -832,31 +1092,32 @@ impl Service {
         db.commit().await?;
         Ok(merge(json!({"id":id}), result))
     }
-    pub(super) async fn reconcile_db(
-        &self,
-        db: &mut Db,
+    #[allow(clippy::too_many_arguments)]
+    async fn run_reconcile_cpu(
+        permit: tokio::sync::OwnedSemaphorePermit,
         c: &Value,
         end: &str,
         rows: Arc<Vec<BillRow>>,
-        mode: &str,
+        usage: Vec<UsageRow>,
+        details: BTreeMap<i64, RequestDetail>,
+        names: Arc<BTreeMap<i64, String>>,
+        mode: String,
+        include_detail_rows: bool,
     ) -> Result<Value> {
-        let permit = self
-            .cpu
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::unavailable())?;
-        let usage = Self::usage(db, c, end).await?;
-        let details = Self::details(db, c, end).await?;
-        let names = Self::names(db).await?;
         let start = text(c, "start").to_owned();
         let end = end.to_owned();
-        let mode = mode.to_owned();
         let creditor = int(c, "creditor_id");
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let mut result =
-                billing::reconcile_summary(&rows, &usage, &details, &start, &end, &mode)?;
+            let mut result = billing::reconcile_summary(
+                &rows,
+                &usage,
+                &details,
+                &start,
+                &end,
+                &mode,
+                include_detail_rows,
+            )?;
             let mut shares = bill_allocations(&result, creditor)?;
             Self::apply_names(&mut shares, &names);
             result["allocations"] = shares;
@@ -882,24 +1143,43 @@ impl Service {
         if text(&p, "expires_at") < time::now().as_str() {
             return Err(Error::conflict("账单预览已过期"));
         }
-        let mut p: Value = serde_json::from_str(text(&p, "payload"))?;
-        let end = text(&p["result"], "end").to_owned();
+        let prepared_payload: BillPreviewPrepared = serde_json::from_str(text(&p, "payload"))?;
+        drop(p);
+        let end = text(&prepared_payload.result, "end").to_owned();
+        let mode = prepared_payload.result["allocation_mode"]
+            .as_str()
+            .unwrap_or("proportional")
+            .to_owned();
         drop(db);
         self.sync_selection(&[json!(cid)], &end, None).await?;
+        // Acquire store.read() before self.cpu (matching all other calculation paths)
+        // so read-pool permits and CPU permits cannot AB-BA deadlock, then release db
+        // before spawning the blocking reconciliation task.
         let mut db = self.store.read().await?;
         let c = one(&mut db, "SELECT * FROM cycles WHERE id=?", &[json!(cid)]).await?;
         let revision = store::revision(&mut db, int(&c, "account_id")).await?;
-        let fresh = self
-            .reconcile_db(
-                &mut db,
-                &c,
-                &end,
-                Arc::new(serde_json::from_value(p["rows"].take())?),
-                p["result"]["allocation_mode"]
-                    .as_str()
-                    .unwrap_or("proportional"),
-            )
-            .await?;
+        let permit = self
+            .cpu
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::unavailable())?;
+        let usage = Self::usage(&mut db, &c, &end).await?;
+        let details = Self::details(&mut db, &c, &end).await?;
+        let names = Self::names(&mut db).await?;
+        drop(db);
+        let fresh = Self::run_reconcile_cpu(
+            permit,
+            &c,
+            &end,
+            Arc::new(prepared_payload.rows),
+            usage,
+            details,
+            names,
+            mode,
+            false,
+        )
+        .await?;
         Ok((fresh, revision))
     }
     pub async fn confirm_bill(
@@ -922,8 +1202,8 @@ impl Service {
         if text(&p, "expires_at") < time::now().as_str() {
             return Err(Error::conflict("账单预览已过期"));
         }
-        let payload: Value = serde_json::from_str(text(&p, "payload"))?;
-        let result = &payload["result"];
+        let payload: BillPreviewConfirm = serde_json::from_str(text(&p, "payload"))?;
+        let result = &payload.result;
         let c = one(db, "SELECT * FROM cycles WHERE id=?", &[json!(cid)]).await?;
         Self::independent_cycle(&c)?;
         if c["status"] != "open"
@@ -946,7 +1226,7 @@ impl Service {
         let difference_confirmed =
             mode == "proportional" && (int(&fresh, "unmatched_count") != 0 || gap.is_some());
         let outside_confirmed = int(&fresh, "outside_count") != 0;
-        exec(db,"INSERT INTO bill_imports(cycle_id,file_name,file_hash,rows,created_by,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(cycle_id,file_hash) DO NOTHING",&[json!(cid),result["file_name"].clone(),result["file_hash"].clone(),json!(dumps(&payload["rows"])),actor["id"].clone(),json!(time::now())]).await?;
+        exec(db,"INSERT INTO bill_imports(cycle_id,file_name,file_hash,rows,created_by,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(cycle_id,file_hash) DO NOTHING",&[json!(cid),result["file_name"].clone(),result["file_hash"].clone(),Value::String(payload.rows.get().to_owned()),actor["id"].clone(),json!(time::now())]).await?;
         let bill = one(
             db,
             "SELECT id FROM bill_imports WHERE cycle_id=? AND file_hash=?",

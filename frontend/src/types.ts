@@ -145,6 +145,7 @@ export type Calculation = {
   record_count: number;
   creditor_name?: string;
   drift?: boolean;
+  data_quality?: string;
   start_mode?: StartMode;
   start_lower?: string | null;
   start_upper?: string | null;
@@ -199,12 +200,11 @@ export type Expense = {
   allocation_mode: "equal" | "custom";
   members?: {
     user_id: number;
-    weight?: string | number;
+    weight?: number;
   }[];
   status?: string;
   version: number;
   settlement_id?: number | null;
-  created_at?: string;
 };
 export type ExpenseCalculation = {
   source_type: "fixed_expense";
@@ -258,3 +258,9 @@ export type NetBalance = {
 };
 export type NetPayment = NetBalance & { id: number; created_at: string };
 export type NetDetail = NetBalance & { orders: Order[]; id?: number; created_at?: string; note?: string; reference?: string };
+export type BootstrapData = {
+  me: Actor;
+  overview: Overview;
+  vendors: { vendors: Vendor[]; account_revision?: string };
+  account_state: AccountState;
+};

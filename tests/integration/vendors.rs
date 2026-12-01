@@ -1,215 +1,17 @@
-mod support;
+use crate::support;
 
-use serde_json::{Value, json};
-use settlement::{
-    billing::UsageRow,
-    error::Result,
-    service::{Prepared, vendor_billing::vendor_allocations},
+use serde_json::json;
+use settlement::service::Prepared;
+use support::{
+    legacy::{
+        END, Harness, START, admin, assert_error, cycle_for_account, cycle_row, mutate, payer,
+        vendor_period_row,
+    },
+    vendor::{
+        bill_csv, confirm_vendor_bill, create_vendor, mutate_with_prepared, period_from_vendor,
+        settle_group,
+    },
 };
-use support::legacy::{
-    END, Harness, START, admin, assert_error, cycle_for_account, cycle_row, mutate, payer,
-    vendor_period_row,
-};
-
-fn usage(id: i64, root_id: i64, user_id: i64, amount: &str) -> UsageRow {
-    UsageRow {
-        account_id: root_id,
-        amount: amount.to_owned(),
-        created_at: format!("2025-01-{:02}T00:00:00.000000+00:00", id),
-        id,
-        root_id,
-        user_id,
-    }
-}
-
-fn member(id: i64, account_id: i64, name: &str) -> Value {
-    json!({"id":id,"account_id":account_id,"current_name":name,"name":name})
-}
-
-fn amount(accounts: &Value, account_id: i64) -> i64 {
-    accounts
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|account| account["account_id"] == account_id)
-        .and_then(|account| account["amount_fen"].as_i64())
-        .unwrap_or_else(|| panic!("account {account_id} has no allocated amount"))
-}
-
-fn allocation(accounts: &Value, account_id: i64, user_id: i64) -> i64 {
-    accounts
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|account| account["account_id"] == account_id)
-        .unwrap()["allocations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|share| share["user_id"] == user_id)
-        .and_then(|share| share["amount_fen"].as_i64())
-        .unwrap_or_else(|| panic!("account {account_id} has no user {user_id} allocation"))
-}
-
-async fn create_vendor(harness: &Harness, account_ids: &[i64], cost: &str, key: &str) -> Value {
-    mutate(
-        harness,
-        key,
-        "create-vendor",
-        &json!({
-            "name":"Fixture Vendor",
-            "cost":cost,
-            "creditor_id":2,
-            "account_ids":account_ids,
-            "start":START,
-            "start_mode":"exact"
-        }),
-    )
-    .await
-    .expect("create vendor group")
-}
-
-fn period_from_vendor(vendor: &Value) -> Value {
-    vendor
-        .get("period")
-        .cloned()
-        .unwrap_or_else(|| panic!("create-vendor must return period: {vendor}"))
-}
-
-fn bill_csv() -> String {
-    concat!(
-        "Time,Billed Cost,Model,Input Tokens,Output Tokens,Cache Read Tokens,Cache Creation Tokens,Request ID\n",
-        "2025-01-01T00:00:00+00:00,1.00,fixture-model,10,20,0,0,fixture-1\n",
-        "2025-01-10T00:00:00+00:00,3.00,fixture-model,10,20,0,0,fixture-2\n",
-        "2025-01-05T00:00:00+00:00,2.00,fixture-model,10,20,0,0,fixture-6\n"
-    )
-    .to_owned()
-}
-
-async fn confirm_vendor_bill(harness: &Harness, period: &Value, csv: String) -> Result<Value> {
-    let preview = harness
-        .app
-        .service
-        .vendor_bill_preview(
-            &admin(),
-            period["id"].as_i64().unwrap(),
-            &json!({
-                "version":period["version"],
-                "end":END,
-                "allocation_mode":"proportional",
-                "file_name":"fixture-vendor.csv",
-                "csv":csv
-            }),
-        )
-        .await?;
-    let prepared = harness
-        .app
-        .service
-        .prepare_vendor_bill(
-            &admin(),
-            period["id"].as_i64().unwrap(),
-            &json!({"preview_id":preview["id"]}),
-        )
-        .await?;
-    mutate_with_prepared(
-        harness,
-        &format!("vendor-bill-confirm-key-{}", period["id"].as_i64().unwrap()),
-        &format!("vendor-bill-confirm:{}", period["id"].as_i64().unwrap()),
-        &json!({
-            "preview_id":preview["id"],
-            "version":period["version"],
-        }),
-        Prepared {
-            vendor_bill: Some(prepared),
-            ..Prepared::default()
-        },
-    )
-    .await
-}
-
-async fn mutate_with_prepared(
-    harness: &Harness,
-    key: &str,
-    action: &str,
-    payload: &Value,
-    prepared: Prepared,
-) -> Result<Value> {
-    harness
-        .app
-        .service
-        .mutate(&admin(), key, action, payload, prepared, None)
-        .await
-}
-
-#[test]
-fn vendor_allocations_use_account_then_user_largest_remainder() {
-    let members = vec![member(20, 200, "B"), member(10, 100, "A")];
-    let records = vec![
-        usage(1, 100, 2, "1"),
-        usage(2, 100, 3, "2"),
-        usage(3, 200, 4, "1"),
-        usage(4, 200, 5, "1"),
-    ];
-    let split = vendor_allocations(101, 9, &members, &records, &json!([]), None).unwrap();
-    assert_eq!(split["basis"], "local_consumption");
-    assert_eq!(amount(&split["accounts"], 100), 61);
-    assert_eq!(amount(&split["accounts"], 200), 40);
-    assert_eq!(allocation(&split["accounts"], 100, 2), 20);
-    assert_eq!(allocation(&split["accounts"], 100, 3), 41);
-    assert_eq!(allocation(&split["accounts"], 200, 4), 20);
-    assert_eq!(allocation(&split["accounts"], 200, 5), 20);
-
-    let reversed = vendor_allocations(
-        101,
-        9,
-        &[members[1].clone(), members[0].clone()],
-        &[
-            usage(4, 200, 5, "1"),
-            usage(2, 100, 3, "2"),
-            usage(3, 200, 4, "1"),
-            usage(1, 100, 2, "1"),
-        ],
-        &json!([]),
-        None,
-    )
-    .unwrap();
-    assert_eq!(reversed["basis"], "local_consumption");
-    assert_eq!(amount(&reversed["accounts"], 100), 61);
-    assert_eq!(amount(&reversed["accounts"], 200), 40);
-    assert_eq!(allocation(&reversed["accounts"], 100, 2), 20);
-    assert_eq!(allocation(&reversed["accounts"], 100, 3), 41);
-}
-
-#[test]
-fn vendor_allocations_use_matched_upstream_and_reject_zero_basis() {
-    let members = vec![member(10, 100, "A"), member(20, 200, "B")];
-    let records = vec![usage(1, 100, 3, "100"), usage(2, 200, 4, "100")];
-    let matched = json!([
-        {"usage_id":1,"user_id":3,"amount":"7"},
-        {"usage_id":2,"user_id":4,"amount":"3"}
-    ]);
-    let split = vendor_allocations(100, 2, &members, &records, &matched, None).unwrap();
-    assert_eq!(split["basis"], "matched_upstream");
-    assert_eq!(amount(&split["accounts"], 100), 70);
-    assert_eq!(amount(&split["accounts"], 200), 30);
-
-    let zero = vendor_allocations(
-        100,
-        2,
-        &members,
-        &[usage(1, 100, 3, "0"), usage(2, 200, 4, "0")],
-        &json!([]),
-        None,
-    )
-    .unwrap();
-    assert_eq!(zero["basis"], "local_consumption");
-    assert_eq!(zero["can_confirm"], false);
-    assert!(
-        zero["accounts"].as_array().unwrap().iter().all(|a| {
-            a["amount_fen"].is_null() && a["allocations"].as_array().unwrap().is_empty()
-        })
-    );
-}
 
 #[tokio::test]
 async fn vendor_group_edit_requires_complete_original_members() {
@@ -458,36 +260,6 @@ async fn vendor_bill_difference_requires_explicit_confirmation_and_keeps_c_sourc
     assert!(first_cost > 0 && second_cost > 0);
 }
 
-async fn settle_group(
-    harness: &Harness,
-    period_id: i64,
-    cycle_ids: &[i64],
-    renewals: Value,
-    key: &str,
-) -> Result<Value> {
-    let preview = harness
-        .app
-        .service
-        .preview(
-            &admin(),
-            &json!({"ids":cycle_ids,"expense_ids":[],"end":END}),
-        )
-        .await?;
-    let payload = json!({
-        "preview_id":preview["id"],
-        "renewals":[],
-        "delete_cycle_ids":[],
-        "vendor_renewals":renewals
-    });
-    let prepared = harness
-        .app
-        .service
-        .prepare_settlement(&admin(), &payload)
-        .await?;
-    let _ = period_id;
-    mutate_with_prepared(harness, key, "settle", &payload, prepared).await
-}
-
 #[tokio::test]
 async fn vendor_group_settles_as_one_renews_and_voids_only_as_a_group() {
     let harness = Harness::new().await;
@@ -501,7 +273,6 @@ async fn vendor_group_settles_as_one_renews_and_voids_only_as_a_group() {
     let current = vendor_period_row(&harness, period["id"].as_i64().unwrap()).await;
     let settled = settle_group(
         &harness,
-        period["id"].as_i64().unwrap(),
         &[first, second],
         json!([{
             "period_id":period["id"],
@@ -562,15 +333,9 @@ async fn vendor_group_payment_blocks_group_void() {
     confirm_vendor_bill(&harness, &period, bill_csv())
         .await
         .expect("confirm paid vendor bill");
-    settle_group(
-        &harness,
-        period["id"].as_i64().unwrap(),
-        &[first, second],
-        json!([]),
-        "vendor-paid-settle",
-    )
-    .await
-    .expect("settle paid vendor group");
+    settle_group(&harness, &[first, second], json!([]), "vendor-paid-settle")
+        .await
+        .expect("settle paid vendor group");
     for account_id in [100, 200] {
         let profile = harness
             .rows("profiles")

@@ -122,31 +122,11 @@ impl Service {
         .collect::<BTreeMap<_, _>>();
         Self::balance_with_names(rows, &live_names)
     }
-    pub async fn balances(db: &mut Db, actor: &Value, scope: &str) -> Result<Vec<Value>> {
-        if scope == "all" && text(actor, "role") != "admin" {
-            return Err(Error::new(403, "仅管理员可查看全部对冲账目"));
-        }
-        let pending = Self::pending(
-            db,
-            None,
-            if scope == "all" {
-                None
-            } else {
-                Some(int(actor, "id"))
-            },
-        )
-        .await?;
-        if pending.is_empty() {
-            return Ok(Vec::new());
-        }
-        let live_names = Self::names(db).await?;
-        Self::group_balances(pending, actor, scope, &live_names)
-    }
-    pub(super) async fn balances_with_names(
+    async fn balances_inner(
         db: &mut Db,
         actor: &Value,
         scope: &str,
-        live_names: &BTreeMap<i64, String>,
+        live_names: Option<&BTreeMap<i64, String>>,
     ) -> Result<Vec<Value>> {
         if scope == "all" && text(actor, "role") != "admin" {
             return Err(Error::new(403, "仅管理员可查看全部对冲账目"));
@@ -164,7 +144,24 @@ impl Service {
         if pending.is_empty() {
             return Ok(Vec::new());
         }
-        Self::group_balances(pending, actor, scope, live_names)
+        match live_names {
+            Some(names) => Self::group_balances(pending, actor, scope, names),
+            None => {
+                let names = Self::names(db).await?;
+                Self::group_balances(pending, actor, scope, &names)
+            }
+        }
+    }
+    pub async fn balances(db: &mut Db, actor: &Value, scope: &str) -> Result<Vec<Value>> {
+        Self::balances_inner(db, actor, scope, None).await
+    }
+    pub(super) async fn balances_with_names(
+        db: &mut Db,
+        actor: &Value,
+        scope: &str,
+        live_names: &BTreeMap<i64, String>,
+    ) -> Result<Vec<Value>> {
+        Self::balances_inner(db, actor, scope, Some(live_names)).await
     }
     fn group_balances(
         pending: Vec<Value>,
@@ -316,14 +313,45 @@ impl Service {
         let names = Self::names(&mut db).await?;
         let mut prepared = Prepared::default();
         let mut vendor_cache = BTreeMap::<i64, Value>::new();
-        for snap in cycles {
-            let c = one(
+        let cycle_rows: BTreeMap<i64, Value> = if cycles.is_empty() {
+            BTreeMap::new()
+        } else {
+            let cids: Vec<i64> = cycles.iter().map(|s| int(&s["cycle"], "id")).collect();
+            all(
                 &mut db,
-                "SELECT * FROM cycles WHERE id=?",
-                &[snap["cycle"]["id"].clone()],
+                "SELECT * FROM cycles WHERE id IN (SELECT value FROM json_each(?))",
+                &[Value::String(dumps(&cids))],
             )
-            .await?;
-            let revision = store::revision(&mut db, int(&c, "account_id")).await?;
+            .await?
+            .into_iter()
+            .map(|c| (int(&c, "id"), c))
+            .collect()
+        };
+        let revisions: BTreeMap<i64, i64> = if cycle_rows.is_empty() {
+            BTreeMap::new()
+        } else {
+            let roots: Vec<i64> = cycle_rows
+                .values()
+                .map(|c| int(c, "account_id"))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            all(
+                &mut db,
+                "SELECT root_id,version FROM rust_root_versions WHERE root_id IN (SELECT value FROM json_each(?))",
+                &[Value::String(dumps(&roots))],
+            )
+            .await?
+            .into_iter()
+            .map(|r| (int(&r, "root_id"), int(&r, "version")))
+            .collect()
+        };
+        for snap in cycles {
+            let cid = int(&snap["cycle"], "id");
+            let c = cycle_rows
+                .get(&cid)
+                .ok_or_else(|| Error::new(404, "记录不存在"))?;
+            let revision = revisions.get(&int(c, "account_id")).copied().unwrap_or(0);
             let calc = if let Some(pid) = c["vendor_period_id"].as_i64() {
                 if let std::collections::btree_map::Entry::Vacant(entry) = vendor_cache.entry(pid) {
                     entry.insert(
@@ -343,27 +371,38 @@ impl Service {
                     .cloned()
                     .ok_or_else(Error::unavailable)?
             } else {
-                self.calculate_with_names(&mut db, &c, text(snap, "end"), names.clone())
+                self.calculate_with_names(&mut db, c, text(snap, "end"), names.clone())
                     .await?
             };
-            prepared
-                .calculations
-                .insert(int(&c, "id"), (calc, revision));
+            prepared.calculations.insert(cid, (calc, revision));
         }
-        for snap in array(&snaps)
+        let expense_snaps: Vec<_> = array(&snaps)
             .iter()
             .filter(|s| s["source_type"] == "fixed_expense")
-        {
-            let expense = one(
+            .collect();
+        if !expense_snaps.is_empty() {
+            let eids: Vec<i64> = expense_snaps
+                .iter()
+                .map(|s| int(&s["expense"], "id"))
+                .collect();
+            let expense_rows: BTreeMap<i64, Value> = all(
                 &mut db,
-                "SELECT * FROM expenses WHERE id=?",
-                &[snap["expense"]["id"].clone()],
+                "SELECT * FROM expenses WHERE id IN (SELECT value FROM json_each(?))",
+                &[Value::String(dumps(&eids))],
             )
-            .await?;
-            prepared.expenses.insert(
-                int(&expense, "id"),
-                Self::expense_calculation_with_names(&expense, &names)?,
-            );
+            .await?
+            .into_iter()
+            .map(|e| (int(&e, "id"), e))
+            .collect();
+            for snap in expense_snaps {
+                let eid = int(&snap["expense"], "id");
+                let expense = expense_rows
+                    .get(&eid)
+                    .ok_or_else(|| Error::new(404, "记录不存在"))?;
+                prepared
+                    .expenses
+                    .insert(eid, Self::expense_calculation_with_names(expense, &names)?);
+            }
         }
         Ok(prepared)
     }
@@ -734,6 +773,14 @@ impl Service {
                 int(r, "payer_id"),
                 "管理员已将订单标记为已结清",
                 r["id"].clone(),
+            )
+            .await?;
+        }
+        if !o["batch_id"].is_null() {
+            exec(
+                db,
+                "UPDATE batches SET status='paid' WHERE id=?",
+                &[o["batch_id"].clone()],
             )
             .await?;
         }

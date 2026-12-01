@@ -48,11 +48,19 @@ describe("netting payment confirmation", () => {
     };
     const fetcher = vi.fn<typeof fetch>(async input => {
       const path = String(input);
+      if (path.endsWith("/bootstrap")) {
+        return response({
+          me: { id: 3, name: "Payer", role: "user", csrf: "fixture-csrf" },
+          overview: { accounts: [], estimated_fen: null, pending_fen: 500, receivable_fen: 0, last_sync: "", sync_error: null, coverage_from: "2026-01-01T00:00:00Z" },
+          vendors: { vendors: [] },
+          account_state: { revision: "1", active_ids: [100], checked_at: null, error: null },
+        });
+      }
       if (path.endsWith("/me")) return response({ id: 3, name: "Payer", role: "user", csrf: "fixture-csrf" });
       if (path.endsWith("/accounts/state")) return response({ revision: "1", active_ids: [100], checked_at: null, error: null });
       if (path.endsWith("/overview")) return response({ accounts: [], estimated_fen: null, pending_fen: 500, receivable_fen: 0, last_sync: "", sync_error: null, coverage_from: "2026-01-01T00:00:00Z" });
       if (path.endsWith("/inbox")) return response({ items: [], unread: 0 });
-      if (path.endsWith("/vendors")) return response({ vendors: [] });
+      if (path.endsWith("/vendors") || path.endsWith("/vendors?view=summary")) return response({ vendors: [] });
       if (path.endsWith("/expenses")) return response({ expenses: [] });
       if (path.endsWith("/orders?scope=mine")) return response({ orders: [] });
       if (path.endsWith("/netting/balances?scope=mine")) return response({ balances: [balance] });
@@ -64,12 +72,10 @@ describe("netting payment confirmation", () => {
 
     await render(<App />);
     await click("我的账单");
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+    await flush();
+    await flush();
     await click("确认转账");
+    await flush();
 
     const note = dom.host!.querySelector<HTMLTextAreaElement>("textarea");
     const reference = dom.host!.querySelector<HTMLInputElement>("input[maxlength='128']");
@@ -110,11 +116,19 @@ describe("netting payment confirmation", () => {
     let postAttempts = 0;
     const fetcher = vi.fn<typeof fetch>(async (input, init) => {
       const path = String(input);
+      if (path.endsWith("/bootstrap")) {
+        return response({
+          me: { id: 3, name: "Payer", role: "user", csrf: "fixture-csrf" },
+          overview: { accounts: [], estimated_fen: null, pending_fen: 500, receivable_fen: 0, last_sync: "", sync_error: null, coverage_from: "2026-01-01T00:00:00Z" },
+          vendors: { vendors: [] },
+          account_state: { revision: "1", active_ids: [100], checked_at: null, error: null },
+        });
+      }
       if (path.endsWith("/me")) return response({ id: 3, name: "Payer", role: "user", csrf: "fixture-csrf" });
       if (path.endsWith("/accounts/state")) return response({ revision: "1", active_ids: [100], checked_at: null, error: null });
       if (path.endsWith("/overview")) return response({ accounts: [], estimated_fen: null, pending_fen: 500, receivable_fen: 0, last_sync: "", sync_error: null, coverage_from: "2026-01-01T00:00:00Z" });
       if (path.endsWith("/inbox")) return response({ items: [], unread: 0 });
-      if (path.endsWith("/vendors")) return response({ vendors: [] });
+      if (path.endsWith("/vendors") || path.endsWith("/vendors?view=summary")) return response({ vendors: [] });
       if (path.endsWith("/expenses")) return response({ expenses: [] });
       if (path.endsWith("/orders?scope=mine")) return response({ orders: [] });
       if (path.endsWith("/netting/balances?scope=mine")) return response({ balances: [balance] });
@@ -131,7 +145,9 @@ describe("netting payment confirmation", () => {
     await render(<App />);
     await click("我的账单");
     await flush();
+    await flush();
     await click("确认转账");
+    await flush();
 
     const note = dom.host!.querySelector<HTMLTextAreaElement>("textarea")!;
     const reference = dom.host!.querySelector<HTMLInputElement>("input[maxlength='128']")!;

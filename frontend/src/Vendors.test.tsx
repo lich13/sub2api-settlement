@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { describe, expect, it, vi } from "vitest";
-import { VendorBillPanel, VendorGroups, VendorManager, expandVendorSelection } from "./Vendors";
+import { VendorBillPanel } from "./VendorBillPanel";
+import { VendorGroups, expandVendorSelection } from "./VendorGroups";
+import { VendorManager } from "./VendorManager";
 import {
   click,
   jsonResponse as response,
@@ -737,5 +739,419 @@ describe("vendor bill panel", () => {
     await click(button("确认分摊依据"));
     expect(confirmSeq).toBe(2);
     expect(onConfirmed).toHaveBeenCalledTimes(1);
+  });
+
+  it("resets VendorBillPanel start input when switching period.id and preserves draft opening versions in VendorManager against concurrent overwrites", async () => {
+    const onConfirmed = vi.fn(async () => {});
+    const p1 = period({ id: 501, start: "2026-09-01T00:00:00Z", start_confirmed: false });
+    const p2 = period({ id: 502, start: "2026-09-15T00:00:00Z", start_confirmed: false });
+    await render(
+      <VendorBillPanel
+        period={p1}
+        cycles={[cycle()]}
+        end="2026-10-01T00:00:00Z"
+        onConfirmed={onConfirmed}
+      />,
+    );
+    const startInput = dom.host!.querySelector<HTMLInputElement>('input[type="datetime-local"]')!;
+    setInputValue(startInput, "2026-09-05T12:00");
+    expect(startInput.value).toBe("2026-09-05T12:00");
+
+    await render(
+      <VendorBillPanel
+        period={p2}
+        cycles={[cycle()]}
+        end="2026-10-01T00:00:00Z"
+        onConfirmed={onConfirmed}
+      />,
+    );
+    expect(dom.host!.querySelector<HTMLInputElement>('input[type="datetime-local"]')!.value).toBe(
+      "2026-09-15T08:00",
+    );
+
+    // VendorManager: dirty reset, clean resync, and optimistic concurrency protection on concurrent admin edit.
+    const submittedBodies: Record<string, unknown>[] = [];
+    let serverVersion = 3;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        if (String(input).endsWith("/vendor-periods/70") && init?.method === "PATCH") {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          submittedBodies.push(body);
+          if (body.version !== serverVersion) {
+            return response({ detail: "账号组周期已变化，请刷新" }, 409);
+          }
+          return response({ ok: true });
+        }
+        return response({});
+      }),
+    );
+    const makeVendor = (version: number, costFen: number, memberVersion = version): Vendor => ({
+      id: 7,
+      name: "Shared Pool",
+      cost_fen: costFen,
+      creditor_id: 1,
+      version,
+      archived_at: null,
+      current_members: [],
+      periods: [
+        period({
+          id: 70,
+          vendor_id: 7,
+          cost_fen: costFen,
+          creditor_id: 1,
+          version,
+          members: [cycle({ id: 71, account_id: 101, version: memberVersion })],
+        }),
+      ],
+    });
+    const catalogData: Catalog = {
+      accounts: [],
+      users: [
+        { id: 1, name: "Owner" },
+        { id: 2, name: "Bob" },
+      ],
+      coverage_from: "2026-01-01T00:00:00Z",
+    };
+    const close = vi.fn();
+    const refresh = vi.fn(async () => {});
+    await render(
+      <VendorManager
+        vendors={[makeVendor(3, 8_000)]}
+        accounts={[]}
+        catalog={catalogData}
+        initialVendorId={7}
+        initialAction="edit"
+        close={close}
+        refresh={refresh}
+      />,
+    );
+    const costInputEl = inputForLabel("本期准确总成本（元）");
+    setInputValue(costInputEl, "95.00");
+    // Dirty blocks backdrop close.
+    const dialog = dom.host!.querySelector("dialog")!;
+    await act(async () => {
+      dialog.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(close).not.toHaveBeenCalled();
+
+    // Reverting cost back to baseline resets dirty so clean backdrop close works again.
+    setInputValue(costInputEl, "80.00");
+    await act(async () => {
+      dialog.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(close).toHaveBeenCalledTimes(1);
+
+    // While untouched (!dirty), another admin's polled update cleanly syncs BOTH cost and version.
+    serverVersion = 4;
+    await render(
+      <VendorManager
+        vendors={[makeVendor(4, 12_000)]}
+        accounts={[]}
+        catalog={catalogData}
+        initialVendorId={7}
+        initialAction="edit"
+        close={close}
+        refresh={refresh}
+      />,
+    );
+    expect(inputForLabel("本期准确总成本（元）").value).toBe("120.00");
+
+    // Admin A edits creditor (leaving cost at 120.00 -> dirty=true), while Admin B updates cost to 150.00 (v5).
+    setSelectValue(selectForLabel("统一垫付人"), "2");
+    serverVersion = 5;
+    await render(
+      <VendorManager
+        vendors={[makeVendor(5, 15_000, 5)]}
+        accounts={[]}
+        catalog={catalogData}
+        initialVendorId={7}
+        initialAction="edit"
+        close={close}
+        refresh={refresh}
+      />,
+    );
+    // Live poll MUST NOT overwrite dirty draft input or silently bump draft version to 5.
+    expect(inputForLabel("本期准确总成本（元）").value).toBe("120.00");
+
+    await click(button("保存"));
+    // Submits opening draft version (4) and member version (4), triggering 409 instead of clobbering 150.00!
+    expect(submittedBodies[0]).toMatchObject({
+      version: 4,
+      cost: "120.00",
+      creditor_id: 2,
+      members: [{ cycle_id: 71, version: 4 }],
+    });
+    expect(dom.host!.textContent).toContain("账号组周期已变化，请刷新");
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    // Clicking "加载最新配置" cleanly reloads Admin B's 150.00 + v5 and clears the conflict error.
+    await click(button("加载最新配置"));
+    expect(inputForLabel("本期准确总成本（元）").value).toBe("150.00");
+    expect(selectForLabel("统一垫付人").value).toBe("1");
+    expect(dom.host!.textContent).not.toContain("账号组周期已变化，请刷新");
+
+    // Re-applying creditor change on top of Admin B's 150.00 succeeds with v5 without losing 150.00.
+    setSelectValue(selectForLabel("统一垫付人"), "2");
+    await click(button("保存"));
+    expect(submittedBodies[1]).toMatchObject({
+      version: 5,
+      cost: "150.00",
+      creditor_id: 2,
+      members: [{ cycle_id: 71, version: 5 }],
+    });
+    expect(close).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves opening vendor and period versions for dirty add and renew drafts when polling updates vendors", async () => {
+    const calls: { path: string; body: Record<string, unknown> }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        calls.push({
+          path: String(input),
+          body: JSON.parse(String(init?.body || "{}")) as Record<string, unknown>,
+        });
+        return response({ detail: "账号组已变化，请刷新" }, 409);
+      }),
+    );
+
+    const openPeriodV4 = period({ id: 21, version: 4, members: [cycle()] });
+    const openPeriodV5 = period({ id: 21, version: 5, members: [cycle({ version: 4 })] });
+    const v2 = { ...vendor(openPeriodV4), version: 2 };
+    const v3 = { ...vendor(openPeriodV5), version: 3 };
+
+    // Dirty add draft keeps opening vendor version (2) and period version (4) after poll updates to (3, 5).
+    await render(
+      <VendorManager
+        key="dirty-add-conflict"
+        vendors={[v2]}
+        accounts={[unconfiguredAccount(102, "New member")]}
+        catalog={catalog()}
+        close={vi.fn()}
+        refresh={vi.fn(async () => {})}
+        initialVendorId={5}
+        initialAction="add"
+      />,
+    );
+    await act(async () => {
+      candidateCheckbox("New member").click();
+    });
+    await render(
+      <VendorManager
+        key="dirty-add-conflict"
+        vendors={[v3]}
+        accounts={[unconfiguredAccount(102, "New member")]}
+        catalog={catalog()}
+        close={vi.fn()}
+        refresh={vi.fn(async () => {})}
+        initialVendorId={5}
+        initialAction="add"
+      />,
+    );
+    await click(button("保存"));
+    expect(calls[0]).toEqual({
+      path: "/settlement/api/v1/vendors/5/members",
+      body: { version: 2, period_version: 4, account_ids: [102] },
+    });
+
+    // Dirty renew draft keeps opening vendor version (2) and settled period version (4) after poll updates to (3, 5).
+    const settledV4 = period({
+      id: 21,
+      status: "settled",
+      end: "2026-10-01T00:00:00Z",
+      cost_fen: 10_000,
+      version: 4,
+      members: [cycle({ status: "settled", end: "2026-10-01T00:00:00Z" })],
+    });
+    const settledV5 = { ...settledV4, cost_fen: 18_000, version: 5 };
+    await render(
+      <VendorManager
+        key="dirty-renew-conflict"
+        vendors={[{ ...vendor(settledV4), version: 2 }]}
+        accounts={[]}
+        catalog={catalog()}
+        close={vi.fn()}
+        refresh={vi.fn(async () => {})}
+        initialVendorId={5}
+        initialAction="renew"
+      />,
+    );
+    setInputValue(inputForLabel("下期准确总成本（元）"), "12.00");
+    await render(
+      <VendorManager
+        key="dirty-renew-conflict"
+        vendors={[{ ...vendor(settledV5), version: 3 }]}
+        accounts={[]}
+        catalog={catalog()}
+        close={vi.fn()}
+        refresh={vi.fn(async () => {})}
+        initialVendorId={5}
+        initialAction="renew"
+      />,
+    );
+    await click(button("确认整组续费"));
+    expect(calls[1]).toEqual({
+      path: "/settlement/api/v1/vendors/5/renew",
+      body: { version: 2, period_version: 4, cost: "12.00", creditor_id: 7 },
+    });
+  });
+
+  it("keeps conflict and dirty edits when reloadLatest refresh fails, and exits cleanly when another admin settles or renews concurrently", async () => {
+    const v4 = {
+      ...vendor(period({ id: 70, vendor_id: 7, cost_fen: 8_000, version: 4, members: [cycle({ id: 71, version: 4 })] })),
+      id: 7,
+      version: 4,
+    };
+    const v5 = {
+      ...vendor(period({ id: 70, vendor_id: 7, cost_fen: 15_000, version: 5, members: [cycle({ id: 71, version: 5 })] })),
+      id: 7,
+      version: 5,
+    };
+    const fetcher = vi.fn<typeof fetch>(async () => response({ detail: "账号组周期已变化，请刷新" }, 409));
+    vi.stubGlobal("fetch", fetcher);
+
+    let failRefresh = true;
+    let currentVendors = [v4];
+    const renderEdit = async () => {
+      await render(
+        <VendorManager
+          key="reload-failure-recovery"
+          vendors={currentVendors}
+          accounts={[]}
+          catalog={catalog()}
+          close={vi.fn()}
+          refresh={async () => {
+            if (failRefresh) throw new Error("网络暂时不可用");
+            currentVendors = [v5];
+          }}
+          initialVendorId={7}
+          initialAction="edit"
+        />,
+      );
+    };
+
+    await renderEdit();
+    setInputValue(inputForLabel("本期准确总成本（元）"), "99.00");
+    await click(button("保存"));
+    expect(dom.host!.textContent).toContain("账号组周期已变化，请刷新");
+    expect(button("加载最新配置")).toBeDefined();
+
+    // First click on "加载最新配置" fails to refresh: MUST NOT wipe edits or clear conflict.
+    await click(button("加载最新配置"));
+    expect(dom.host!.textContent).toContain("网络暂时不可用");
+    expect(inputForLabel("本期准确总成本（元）").value).toBe("99.00");
+    expect(button("加载最新配置")).toBeDefined();
+
+    // Network recovers: clicking "加载最新配置" refreshes and loads v5 cleanly.
+    failRefresh = false;
+    await click(button("加载最新配置"));
+    await renderEdit();
+    expect(inputForLabel("本期准确总成本（元）").value).toBe("150.00");
+    expect(dom.host!.textContent).not.toContain("网络暂时不可用");
+    expect(dom.host!.textContent).not.toContain("加载最新配置");
+
+    // Concurrent renew conflict: Admin B already renewed vendor 8 (new open period).
+    const settledP1 = period({
+      id: 80,
+      vendor_id: 8,
+      status: "settled",
+      end: "2026-10-01T00:00:00Z",
+      cost_fen: 10_000,
+      version: 2,
+      members: [cycle({ id: 81, status: "settled", end: "2026-10-01T00:00:00Z" })],
+    });
+    const openP2 = period({
+      id: 82,
+      vendor_id: 8,
+      status: "open",
+      end: null,
+      cost_fen: 14_000,
+      version: 1,
+      members: [cycle({ id: 83, status: "open", end: null })],
+    });
+    const vendorSettled: Vendor = { ...vendor(settledP1), id: 8, version: 2, periods: [settledP1] };
+    const vendorAlreadyRenewed: Vendor = { ...vendor(openP2), id: 8, version: 3, periods: [openP2, settledP1] };
+    const renewRefresh = vi.fn(async () => {});
+
+    await render(
+      <VendorManager
+        key="concurrent-renew-already-open"
+        vendors={[vendorSettled]}
+        accounts={[]}
+        catalog={catalog()}
+        close={vi.fn()}
+        refresh={renewRefresh}
+        initialVendorId={8}
+        initialAction="renew"
+      />,
+    );
+    // Even while untouched, polling an already-renewed vendor must NOT rebind the renew draft to openP2.
+    await render(
+      <VendorManager
+        key="concurrent-renew-already-open"
+        vendors={[vendorAlreadyRenewed]}
+        accounts={[]}
+        catalog={catalog()}
+        close={vi.fn()}
+        refresh={renewRefresh}
+        initialVendorId={8}
+        initialAction="renew"
+      />,
+    );
+    expect(inputForLabel("下期准确总成本（元）").value).toBe("100.00");
+    await click(button("确认整组续费"));
+    const lastRenewCall = fetcher.mock.calls.at(-1);
+    expect(JSON.parse(String(lastRenewCall?.[1]?.body))).toMatchObject({
+      version: 2,
+      period_version: 2,
+    });
+    // Clicking "加载最新配置" exits the invalid renew form to list view without an extra redundant refresh.
+    const callsBeforeReload = renewRefresh.mock.calls.length;
+    await click(button("加载最新配置"));
+    expect(renewRefresh.mock.calls.length).toBe(callsBeforeReload);
+    expect(dom.host!.querySelector("form")).toBeNull();
+    expect(dom.host!.textContent).toContain("账号组已有开放账期，请刷新重试");
+
+    // Concurrent edit conflict where Admin B settles the period: "加载最新配置" exits cleanly to list view.
+    const editRefresh = vi.fn(async () => {});
+    const openEditVendor: Vendor = { ...vendor(openP2), id: 9, version: 3, periods: [{ ...openP2, vendor_id: 9 }] };
+    const settledEditVendor: Vendor = {
+      ...openEditVendor,
+      version: 4,
+      periods: [{ ...openP2, vendor_id: 9, status: "settled", end: "2026-10-15T00:00:00Z", version: 2 }],
+    };
+    await render(
+      <VendorManager
+        key="concurrent-edit-settled"
+        vendors={[openEditVendor]}
+        accounts={[]}
+        catalog={catalog()}
+        close={vi.fn()}
+        refresh={editRefresh}
+        initialVendorId={9}
+        initialAction="edit"
+      />,
+    );
+    setInputValue(inputForLabel("本期准确总成本（元）"), "160.00");
+    await render(
+      <VendorManager
+        key="concurrent-edit-settled"
+        vendors={[settledEditVendor]}
+        accounts={[]}
+        catalog={catalog()}
+        close={vi.fn()}
+        refresh={editRefresh}
+        initialVendorId={9}
+        initialAction="edit"
+      />,
+    );
+    await click(button("保存"));
+    const editRefreshCallsBeforeReload = editRefresh.mock.calls.length;
+    await click(button("加载最新配置"));
+    expect(editRefresh.mock.calls.length).toBe(editRefreshCallsBeforeReload);
+    expect(dom.host!.querySelector("form")).toBeNull();
+    expect(dom.host!.textContent).toContain("当前没有开放账期，请使用整组续费入口");
   });
 });

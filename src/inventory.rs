@@ -6,15 +6,17 @@ use crate::{
     time,
 };
 use serde_json::{Value, json};
+use sqlx::Connection;
 use std::{
     collections::{BTreeMap, HashSet},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, RwLock};
+
 #[derive(Clone)]
 pub struct AccountSnapshot {
     pub rows: BTreeMap<i64, Value>,
@@ -24,6 +26,7 @@ pub struct AccountSnapshot {
     pub last_attempt: Option<Instant>,
     pub dirty: bool,
 }
+
 impl AccountSnapshot {
     pub fn active(&self) -> Vec<Value> {
         self.rows
@@ -34,27 +37,50 @@ impl AccountSnapshot {
             .collect()
     }
     pub fn state(&self) -> Value {
-        let active = self.active();
-        json!({"revision":self.revision,"checked_at":self.checked_at,"error":self.error,
-            "active_ids":active.iter().map(|v|int(v,"id")).collect::<Vec<_>>(),
-            "accounts":active.iter().map(|v|json!({"id":v["id"],"name":v["name"]})).collect::<Vec<_>>()})
+        let mut active_ids = Vec::new();
+        let mut accounts = Vec::new();
+        for v in self
+            .rows
+            .values()
+            .rev()
+            .filter(|a| !flag(a, "deleted") && a["id"] == a["root_id"])
+        {
+            active_ids.push(int(v, "id"));
+            accounts.push(json!({"id": v["id"], "name": v["name"]}));
+        }
+        json!({
+            "revision": self.revision,
+            "checked_at": self.checked_at,
+            "error": self.error,
+            "active_ids": active_ids,
+            "accounts": accounts,
+        })
+    }
+    pub fn state_from_active(&self, active: &[Value]) -> Value {
+        json!({
+            "revision": self.revision,
+            "checked_at": self.checked_at,
+            "error": self.error,
+            "active_ids": active.iter().map(|v| int(v, "id")).collect::<Vec<_>>(),
+            "accounts": active.iter().map(|v| json!({"id": v["id"], "name": v["name"]})).collect::<Vec<_>>(),
+        })
     }
 }
+
 #[derive(Clone)]
 pub struct Inventory {
     pub state: Arc<RwLock<AccountSnapshot>>,
+    fetch_seq: Arc<AtomicU64>,
+    applied_fetch_seq: Arc<AtomicU64>,
     write_seq: Arc<AtomicU64>,
     persisted_seq: Arc<AtomicU64>,
+    background_running: Arc<AtomicBool>,
     refresh_lock: Arc<Mutex<()>>,
     store: Store,
     source: Source,
 }
+
 impl Inventory {
-    pub async fn active_snapshot(&self) -> (Value, Vec<Value>) {
-        self.refresh(false).await;
-        let snapshot = self.state.read().await;
-        (snapshot.state(), snapshot.active())
-    }
     pub async fn new(store: Store, source: Source) -> Result<Self> {
         let mut db = store.read().await?;
         let rows = store::all(&mut db, "SELECT * FROM accounts", &[])
@@ -65,8 +91,11 @@ impl Inventory {
         Ok(Self {
             store,
             source,
+            fetch_seq: Arc::new(AtomicU64::new(0)),
+            applied_fetch_seq: Arc::new(AtomicU64::new(0)),
             write_seq: Arc::new(AtomicU64::new(0)),
             persisted_seq: Arc::new(AtomicU64::new(0)),
+            background_running: Arc::new(AtomicBool::new(false)),
             refresh_lock: Arc::new(Mutex::new(())),
             state: Arc::new(RwLock::new(AccountSnapshot {
                 rows,
@@ -78,10 +107,55 @@ impl Inventory {
             })),
         })
     }
+
+    pub fn begin_fetch(&self) -> u64 {
+        self.fetch_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn set_background_running(&self, running: bool) {
+        self.background_running.store(running, Ordering::Release);
+    }
+
+    fn read_ttl(&self) -> Duration {
+        if self.background_running.load(Ordering::Acquire) {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(4)
+        }
+    }
+
+    pub async fn snapshot_for_read(&self) -> (Value, bool) {
+        let ttl = self.read_ttl();
+        {
+            let snapshot = self.state.read().await;
+            if snapshot.last_attempt.is_some_and(|t| t.elapsed() < ttl) {
+                return (snapshot.state(), false);
+            }
+        }
+        let state = self.refresh_with_ttl(false, ttl).await;
+        (state, true)
+    }
+
+    pub async fn active_snapshot(&self) -> (Value, Vec<Value>) {
+        let ttl = self.read_ttl();
+        {
+            let snapshot = self.state.read().await;
+            if snapshot.last_attempt.is_some_and(|t| t.elapsed() < ttl) {
+                let active = snapshot.active();
+                return (snapshot.state_from_active(&active), active);
+            }
+        }
+        let _ = self.refresh_with_ttl(false, ttl).await;
+        let snapshot = self.state.read().await;
+        let active = snapshot.active();
+        (snapshot.state_from_active(&active), active)
+    }
+
     pub(crate) async fn needs_persist(&self) -> bool {
         self.persisted_seq.load(Ordering::Acquire) < self.write_seq.load(Ordering::Acquire)
             || self.state.read().await.dirty
     }
+
     pub(crate) async fn mark_persisted(&self, seq: u64) {
         let mut state = self.state.write().await;
         let prev = self.persisted_seq.fetch_max(seq, Ordering::AcqRel);
@@ -89,16 +163,79 @@ impl Inventory {
             state.dirty = false;
         }
     }
+
+    pub async fn apply_snapshot(&self, seq: u64, raw: Vec<Value>) -> Result<bool> {
+        let raw_len = raw.len();
+        let current: BTreeMap<_, _> = raw.into_iter().map(|a| (int(&a, "id"), a)).collect();
+        if current.len() != raw_len || current.keys().any(|id| *id <= 0) {
+            tracing::warn!("upstream account snapshot contained invalid or duplicate account ids");
+            return Err(Error::unavailable());
+        }
+        let mut state = self.state.write().await;
+        if seq <= self.applied_fetch_seq.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        state.last_attempt = Some(Instant::now());
+        let known: BTreeMap<i64, i64> = state
+            .rows
+            .iter()
+            .map(|(id, a)| (*id, int(a, "root_id")))
+            .collect();
+        let roots = roots(&current, &known)?;
+        let mut rows: BTreeMap<i64, Value> = state
+            .rows
+            .iter()
+            .filter(|(id, _)| !current.contains_key(id))
+            .map(|(id, a)| {
+                let mut a = a.clone();
+                a["deleted"] = json!(1);
+                (*id, a)
+            })
+            .collect();
+        for (id, a) in current {
+            rows.insert(
+                id,
+                json!({
+                    "id": id,
+                    "name": a["name"],
+                    "platform": a["platform"],
+                    "status": a["status"],
+                    "deleted": i64::from(flag(&a, "deleted")),
+                    "root_id": roots[&id],
+                    "created_at": time::instant(text(&a, "created_at"))?,
+                }),
+            );
+        }
+        self.applied_fetch_seq.store(seq, Ordering::Release);
+        let stamp = time::now();
+        let changed = rows != state.rows;
+        if changed {
+            self.write_seq.fetch_add(1, Ordering::AcqRel);
+        }
+        state.dirty |= changed;
+        if changed || state.revision.is_empty() {
+            state.revision = stamp.clone();
+        }
+        state.rows = rows;
+        state.checked_at = json!(stamp);
+        state.error = Value::Null;
+        Ok(true)
+    }
+
     pub async fn refresh(&self, force: bool) -> Value {
-        if !force
-            && self
-                .state
-                .read()
-                .await
-                .last_attempt
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(4))
-        {
-            return self.state.read().await.state();
+        self.refresh_with_ttl(force, Duration::from_secs(4)).await
+    }
+
+    pub async fn refresh_background(&self) -> Value {
+        self.refresh_with_ttl(false, Duration::ZERO).await
+    }
+
+    async fn refresh_with_ttl(&self, force: bool, ttl: Duration) -> Value {
+        if !force && !ttl.is_zero() {
+            let snapshot = self.state.read().await;
+            if snapshot.last_attempt.is_some_and(|t| t.elapsed() < ttl) {
+                return snapshot.state();
+            }
         }
         let guard = if force {
             Some(self.refresh_lock.lock().await)
@@ -108,60 +245,47 @@ impl Inventory {
         let Some(_guard) = guard else {
             return self.state.read().await.state();
         };
-        if !force
-            && self
-                .state
-                .read()
-                .await
-                .last_attempt
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(4))
-        {
-            return self.state.read().await.state();
+        if !force && !ttl.is_zero() {
+            let snapshot = self.state.read().await;
+            if snapshot.last_attempt.is_some_and(|t| t.elapsed() < ttl) {
+                return snapshot.state();
+            }
         }
         self.state.write().await.last_attempt = Some(Instant::now());
-        let result=async{
-            let raw=self.source.accounts().await?;let current:BTreeMap<_,_>=raw.iter().cloned().map(|a|(int(&a,"id"),a)).collect();
-            if current.len()!=raw.len()||current.keys().any(|id|*id<=0){
-                tracing::warn!("upstream account snapshot contained invalid or duplicate account ids");
-                return Err(Error::unavailable());
-            }
-            let prior=self.state.read().await.rows.clone();
-            let known=prior.iter().map(|(id,a)|(*id,int(a,"root_id"))).collect();
-            let roots=roots(&current,&known)?;
-            let mut rows:BTreeMap<_,_>=prior.iter().filter(|(id,_)|!current.contains_key(id)).map(|(id,a)|{let mut a=a.clone();a["deleted"]=json!(1);(*id,a)}).collect();
-            for (id,a) in current{rows.insert(id,json!({"id":id,"name":a["name"],"platform":a["platform"],"status":a["status"],"deleted":i64::from(flag(&a,"deleted")),"root_id":roots[&id],"created_at":time::instant(text(&a,"created_at"))?}));}
-            let stamp=time::now();
-            let changed = rows != prior;
-            {
-                let mut state=self.state.write().await;
-                if changed {
-                    self.write_seq.fetch_add(1, Ordering::AcqRel);
-                }
-                state.dirty|=changed;
-                if changed || state.revision.is_empty() {
-                    state.revision=stamp.clone();
-                }
-                state.rows=rows;
-                state.checked_at=json!(stamp);
-                state.error=Value::Null;
-            }
-            if self.needs_persist().await
-                && let Some(mut conn)=self.store.writes.try_acquire()
-                    && store::exec(&mut conn,"BEGIN IMMEDIATE",&[]).await.is_ok(){
-                        match self.persist_seq(&mut conn).await{Ok(seq)=>{store::exec(&mut conn,"COMMIT",&[]).await?;self.mark_persisted(seq).await;},Err(e)=>{let _=store::exec(&mut conn,"ROLLBACK",&[]).await;return Err(e);}}
-                    }
-            Ok::<(),Error>(())
-        }.await;
-        if let Err(err) = result {
+        let seq = self.begin_fetch();
+        let fetch_result: Result<bool> = async {
+            let raw = self.source.accounts().await?;
+            self.apply_snapshot(seq, raw).await
+        }
+        .await;
+        if let Err(err) = fetch_result {
             tracing::warn!(error = %err, "account inventory refresh failed");
-            self.state.write().await.error = json!("账号状态核对失败，暂保留最近列表");
+            let mut state = self.state.write().await;
+            if seq >= self.applied_fetch_seq.load(Ordering::Acquire) {
+                state.error = json!("账号状态核对失败，暂保留最近列表");
+            }
+        } else if self.needs_persist().await
+            && let Some(mut conn) = self.store.writes.try_acquire()
+        {
+            // Keep local persistence failures separate from upstream refresh health:
+            // the in-memory snapshot stays valid and remains marked dirty for retry.
+            let persist_result: Result<u64> = async {
+                let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+                let seq = self.persist_seq(&mut tx).await?;
+                tx.commit().await?;
+                Ok(seq)
+            }
+            .await;
+            match persist_result {
+                Ok(seq) => self.mark_persisted(seq).await,
+                Err(err) => {
+                    tracing::warn!(error = %err, "account inventory local persistence deferred");
+                }
+            }
         }
         self.state.read().await.state()
     }
-    pub async fn persist(&self, db: &mut sqlx::SqliteConnection) -> Result<()> {
-        let _ = self.persist_seq(db).await?;
-        Ok(())
-    }
+
     pub(crate) async fn persist_seq(&self, db: &mut sqlx::SqliteConnection) -> Result<u64> {
         let (rows, seq) = {
             let state = self.state.read().await;
@@ -191,6 +315,7 @@ impl Inventory {
         Ok(seq)
     }
 }
+
 pub fn roots(
     current: &BTreeMap<i64, Value>,
     known: &BTreeMap<i64, i64>,
@@ -219,4 +344,153 @@ pub fn roots(
         );
     }
     Ok(roots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn account(id: i64, name: &str, deleted: bool) -> Value {
+        json!({
+            "id": id,
+            "name": name,
+            "platform": "claude",
+            "status": "active",
+            "deleted": deleted,
+            "parent_account_id": 0,
+            "created_at": "2025-01-01T00:00:00Z",
+        })
+    }
+
+    #[tokio::test]
+    async fn older_fetch_seq_snapshot_cannot_overwrite_newer_snapshot_in_memory_or_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path().join("fixture.json");
+        std::fs::write(&fixture, r#"{"accounts":[],"users":[],"usage":[]}"#).unwrap();
+        let store = Store::open(&dir.path().join("settlement.db"))
+            .await
+            .unwrap();
+        let config = Config {
+            data_dir: dir.path().to_path_buf(),
+            source_url: String::new(),
+            fixture: Some(fixture),
+            origin: "https://example.invalid".to_owned(),
+            verify_url: "http://127.0.0.1:1".to_owned(),
+            bind: "127.0.0.1:0".parse().unwrap(),
+            background: false,
+            read_only: false,
+            external_writes: false,
+            test: true,
+            revision: "test".to_owned(),
+            assets: dir.path().to_path_buf(),
+        };
+        let source = Source::new(&config).await.unwrap();
+        let inventory = Inventory::new(store.clone(), source).await.unwrap();
+
+        // Seed initial state (seq 1) with two live accounts.
+        let seed_seq = inventory.begin_fetch();
+        assert!(
+            inventory
+                .apply_snapshot(
+                    seed_seq,
+                    vec![account(100, "Alpha v1", false), account(200, "Beta", false)],
+                )
+                .await
+                .unwrap()
+        );
+        {
+            let mut db = store.write().await.unwrap();
+            let pseq = inventory.persist_seq(&mut db).await.unwrap();
+            db.commit().await.unwrap();
+            inventory.mark_persisted(pseq).await;
+        }
+        assert!(!inventory.needs_persist().await);
+
+        // Simulate scheduled sync beginning a fetch BEFORE Inventory::refresh,
+        // while Inventory::refresh starts after it and applies a newer snapshot first.
+        let sync_seq = inventory.begin_fetch();
+        let refresh_seq = inventory.begin_fetch();
+        assert!(sync_seq < refresh_seq);
+
+        // Newer refresh renames 100 and omits 200 (deleted), without persisting yet.
+        assert!(
+            inventory
+                .apply_snapshot(refresh_seq, vec![account(100, "Alpha v2", false)])
+                .await
+                .unwrap()
+        );
+        assert!(inventory.needs_persist().await);
+
+        // Older scheduled sync finishes later with stale pre-rename, pre-delete snapshot:
+        // must be ignored in memory AND must not corrupt subsequent SQLite persistence.
+        assert!(
+            !inventory
+                .apply_snapshot(
+                    sync_seq,
+                    vec![
+                        account(100, "Alpha stale", false),
+                        account(200, "Beta", false),
+                    ],
+                )
+                .await
+                .unwrap()
+        );
+        {
+            let state = inventory.state.read().await;
+            assert_eq!(text(&state.rows[&100], "name"), "Alpha v2");
+            assert_eq!(int(&state.rows[&200], "deleted"), 1);
+        }
+
+        // Persist (as sync.rs does) and verify SQLite receives the newer snapshot, not the stale one.
+        {
+            let mut db = store.write().await.unwrap();
+            let pseq = inventory.persist_seq(&mut db).await.unwrap();
+            db.commit().await.unwrap();
+            inventory.mark_persisted(pseq).await;
+        }
+        assert!(!inventory.needs_persist().await);
+        {
+            let mut db = store.read().await.unwrap();
+            let rows: BTreeMap<i64, Value> = store::all(&mut db, "SELECT * FROM accounts", &[])
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| (int(&r, "id"), r))
+                .collect();
+            assert_eq!(text(&rows[&100], "name"), "Alpha v2");
+            assert_eq!(int(&rows[&200], "deleted"), 1);
+        }
+
+        // A stale or duplicate-seq snapshot arriving after persistence must not mark inventory dirty again.
+        for stale_seq in [0, sync_seq, refresh_seq] {
+            assert!(
+                !inventory
+                    .apply_snapshot(
+                        stale_seq,
+                        vec![
+                            account(100, "Alpha stale", false),
+                            account(200, "Beta", false),
+                        ],
+                    )
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(!inventory.needs_persist().await);
+
+        // A strictly newer sequence applies normally and marks inventory dirty for persistence.
+        let newer_seq = inventory.begin_fetch();
+        assert!(
+            inventory
+                .apply_snapshot(newer_seq, vec![account(100, "Alpha v3", false)])
+                .await
+                .unwrap()
+        );
+        assert!(inventory.needs_persist().await);
+        assert_eq!(
+            text(&inventory.state.read().await.rows[&100], "name"),
+            "Alpha v3"
+        );
+    }
 }

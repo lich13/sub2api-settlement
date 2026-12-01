@@ -1,11 +1,11 @@
 {
   "name": "sub2api-settlement",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc -p tsconfig.build.json --noEmit && vite build",
     "test": "vitest run",
     "test:e2e": "playwright test"
   },

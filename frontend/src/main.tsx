@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import { createRoot } from "react-dom/client";
 import {
   ArrowDownLeft,
@@ -8,12 +18,17 @@ import {
   Plus,
   Search,
   Settings2,
+  SettlementLogo,
   Wallet,
+  X,
 } from "./Icons";
-import { api, ApiError, formatVersion, money, setCsrf } from "./api";
+import { api, ApiError, errorMessage, isAbortError, setCsrf } from "./api";
+import { formatVersion, money } from "./format";
 import type {
   Account,
+  AccountState,
   Actor,
+  BootstrapData,
   Calculation,
   Catalog,
   Cycle,
@@ -30,54 +45,128 @@ import type {
 import { useAccountState } from "./useAccountState";
 import {
   VendorGroups,
-  VendorManager,
   currentPeriod,
   expandVendorSelection,
   visibleVendorGroups,
   type GroupAction,
-} from "./Vendors";
-import { CycleForm, Empty, ExpenseForm, FormError } from "./Forms";
-import { SettleForm } from "./SettleForm";
-import { Select } from "./Modal";
-import { NettingList, NettingReceivables } from "./Netting";
-import { AuditLog, OperationStatus } from "./Operations";
-import { AccountsTable, ExpensesList } from "./AccountsView";
-import { DeletionsList, ManageCyclesTable } from "./ManageView";
+} from "./VendorGroups";
+import { AccountsTable } from "./AccountsView";
+import { Modal, Select } from "./Modal";
 import {
-  ConfirmActionDialog,
-  DetailDialog,
-  InboxDialog,
-  StartConfirmDialog,
-  type ConfirmState,
-  type DetailState,
-  type InboxItem,
-} from "./DetailDialogs";
+  Empty,
+  FormError,
+  SkeletonCards,
+  SkeletonList,
+  SkeletonTable,
+} from "./ui";
+import type { ConfirmState, DetailState, InboxItem } from "./DetailDialogs";
 import "./style.css";
-import settlementIcon from "./assets/settlement.svg?raw";
+
+const CycleForm = lazy(() => import("./CycleForm"));
+const ExpenseForm = lazy(() => import("./ExpenseForm"));
+const VendorManager = lazy(() => import("./VendorManager"));
+const SettleForm = lazy(() => import("./SettleForm"));
+const ExpensesList = lazy(() => import("./ExpensesList"));
+const DetailDialog = lazy(() =>
+  import("./DetailDialogs").then((m) => ({ default: m.DetailDialog })),
+);
+const InboxDialog = lazy(() =>
+  import("./DetailDialogs").then((m) => ({ default: m.InboxDialog })),
+);
+const StartConfirmDialog = lazy(() =>
+  import("./DetailDialogs").then((m) => ({ default: m.StartConfirmDialog })),
+);
+const ConfirmActionDialog = lazy(() =>
+  import("./DetailDialogs").then((m) => ({ default: m.ConfirmActionDialog })),
+);
+const NettingList = lazy(() =>
+  import("./Netting").then((m) => ({ default: m.NettingList })),
+);
+const NettingReceivables = lazy(() =>
+  import("./Netting").then((m) => ({ default: m.NettingReceivables })),
+);
+const ManageCyclesTable = lazy(() =>
+  import("./ManageView").then((m) => ({ default: m.ManageCyclesTable })),
+);
+const DeletionsList = lazy(() =>
+  import("./ManageView").then((m) => ({ default: m.DeletionsList })),
+);
+const AuditLog = lazy(() =>
+  import("./Operations").then((m) => ({ default: m.AuditLog })),
+);
+const OperationStatus = lazy(() =>
+  import("./Operations").then((m) => ({ default: m.OperationStatus })),
+);
+
+function applyThemeFromLocation() {
+  if (typeof window === "undefined" || typeof document === "undefined") return;
+  const theme = new URLSearchParams(window.location.search).get("theme");
+  if (theme === "dark" || theme === "light") {
+    document.documentElement.dataset.theme = theme;
+  } else {
+    delete document.documentElement.dataset.theme;
+  }
+}
+
+// Synchronously apply ?theme= before first paint to avoid theme FOUC (CSP-safe).
+applyThemeFromLocation();
+
+function setIfChanged<T>(setter: Dispatch<SetStateAction<T>>, next: NoInfer<T>) {
+  setter((prev) =>
+    prev !== null &&
+    prev !== undefined &&
+    JSON.stringify(prev) === JSON.stringify(next)
+      ? prev
+      : next,
+  );
+}
+
+type ScopedData<T> = {
+  scope: string | null;
+  items: T[];
+};
 
 export function App() {
   const [me, setMe] = useState<Actor | null>(null);
   const [overviewSource, setOverview] = useState<Overview | null>(null);
   const [catalogSource, setCatalog] = useState<Catalog | null>(null);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState("");
+  const [bootstrapAccountState, setBootstrapAccountState] =
+    useState<AccountState | null>(null);
   const [tab, setTab] = useState("accounts");
   const [costView, setCostView] = useState<"accounts" | "expenses">("accounts");
   const [manageTab, setManageTab] = useState("cycles");
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
-  const [orders, setOrders] = useState<Order[]>([]);
-  const [balances, setBalances] = useState<NetBalance[]>([]);
-  const [payments, setPayments] = useState<NetPayment[]>([]);
+  const [ordersData, setOrdersData] = useState<ScopedData<Order>>({
+    scope: null,
+    items: [],
+  });
+  const [balancesData, setBalancesData] = useState<ScopedData<NetBalance>>({
+    scope: null,
+    items: [],
+  });
+  const [paymentsData, setPaymentsData] = useState<ScopedData<NetPayment>>({
+    scope: null,
+    items: [],
+  });
   const [expenses, setExpenses] = useState<ExpenseCalculation[]>([]);
+  const [expensesLoaded, setExpensesLoaded] = useState(false);
   const [historySource, setHistory] = useState<{
     cycles: Cycle[];
     account_revision?: string;
   }>({
     cycles: [],
   });
+  const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [deletions, setDeletions] = useState<DeletionJob[]>([]);
+  const [deletionsLoaded, setDeletionsLoaded] = useState(false);
   const [inboxItems, setInboxItems] = useState<InboxItem[]>([]);
   const [inboxLoading, setInboxLoading] = useState(false);
   const [unread, setUnread] = useState(0);
   const markingRead = useRef(false);
+  const unreadGeneration = useRef(0);
   const [selected, setSelected] = useState<number[]>([]);
   const [form, setForm] = useState<{
     account?: Account;
@@ -88,10 +177,16 @@ export function App() {
   } | null>(null);
   const [vendorsSource, setVendors] = useState<Vendor[]>([]);
   const [vendorRevision, setVendorRevision] = useState("");
+  const vendorsFullLoaded = useRef(false);
+  const vendorsSequence = useRef(0);
   const [vendorManager, setVendorManager] = useState<{
     id?: number;
     action?: GroupAction;
   } | null>(null);
+  const needFullVendorsRef = useRef(false);
+  needFullVendorsRef.current =
+    me?.role === "admin" &&
+    (Boolean(vendorManager) || (tab === "manage" && manageTab === "cycles"));
   const [settlement, setSettlement] = useState<{
     ids: number[];
     expenseIds: number[];
@@ -101,12 +196,21 @@ export function App() {
   const [startCycle, setStartCycle] = useState<Cycle | null>(null);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
   const isAdmin = me?.role === "admin";
-  const [deletions, setDeletions] = useState<DeletionJob[]>([]);
+  const bootstrappedRef = useRef(false);
+  const catalogPromiseRef = useRef<Promise<Catalog | null> | null>(null);
+
+  const accountPollPaused =
+    tab !== "accounts" && !form && !vendorManager && !settlement;
   const { state: accountState, refresh: refreshAccountState } = useAccountState(
     me?.id,
+    {
+      initialState: bootstrapAccountState,
+      paused: accountPollPaused,
+    },
   );
   const active = useMemo(
     () => (accountState?.revision ? new Set(accountState.active_ids) : null),
@@ -231,55 +335,170 @@ export function App() {
   const refreshSequence = useRef(0);
   const detailSequence = useRef(0);
   const inboxSequence = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   function closeDetail() {
     ++detailSequence.current;
     setDetail(null);
   }
 
+  const ensureCatalog = useCallback(async (): Promise<Catalog | null> => {
+    if (!isAdmin) return null;
+    if (catalogSource) return catalogSource;
+    if (catalogPromiseRef.current) return catalogPromiseRef.current;
+    setCatalogLoading(true);
+    setCatalogError("");
+    const promise = api<Catalog>("/catalog")
+      .then((res) => {
+        if (mountedRef.current) {
+          setCatalog(res);
+          setCatalogError("");
+        }
+        return res;
+      })
+      .catch((e) => {
+        if (mountedRef.current) setCatalogError(errorMessage(e));
+        return null;
+      })
+      .finally(() => {
+        catalogPromiseRef.current = null;
+        if (mountedRef.current) setCatalogLoading(false);
+      });
+    catalogPromiseRef.current = promise;
+    return promise;
+  }, [isAdmin, catalogSource]);
+
+  const loadFullVendors = useCallback(async () => {
+    const seq = ++vendorsSequence.current;
+    if (vendorsFullLoaded.current) return;
+    try {
+      const supplierData = await api<{
+        vendors: Vendor[];
+        account_revision?: string;
+      }>("/vendors");
+      if (!mountedRef.current || seq !== vendorsSequence.current) return;
+      vendorsFullLoaded.current = true;
+      setIfChanged(setVendors, supplierData.vendors);
+      setVendorRevision(supplierData.account_revision || "");
+    } catch (e) {
+      if (mountedRef.current && seq === vendorsSequence.current) {
+        setError(errorMessage(e));
+      }
+    }
+  }, []);
+
   useEffect(() => {
     if (!active) return;
-    const editedNewAccount = form?.upgrade?.id ?? (!form?.cycle ? form?.account?.id : undefined);
+    const editedNewAccount =
+      form?.upgrade?.id ?? (!form?.cycle ? form?.account?.id : undefined);
     if (editedNewAccount && !active.has(editedNewAccount)) {
       setForm(null);
       setError("账号已删除，请选择其他账号");
     }
   }, [active, form]);
 
+  // Single-hop bootstrap on mount: loads { me, overview, vendors, account_state } in 1 request.
   useEffect(() => {
-    const theme = new URLSearchParams(location.search).get("theme");
-    if (theme === "dark" || theme === "light") {
-      document.documentElement.dataset.theme = theme;
-    } else {
-      delete document.documentElement.dataset.theme;
-    }
-    api<Actor>("/me")
-      .then((u) => {
-        setCsrf(u.csrf, u.id);
-        setMe(u);
+    applyThemeFromLocation();
+    const controller = new AbortController();
+    const unreadGen = unreadGeneration.current;
+    const vendorsSeq = ++vendorsSequence.current;
+    api<BootstrapData>("/bootstrap", "GET", undefined, controller.signal)
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        setCsrf(data.me.csrf, data.me.id);
+        bootstrappedRef.current = true;
+        setBootstrapAccountState(data.account_state);
+        setOverview(data.overview);
+        if (vendorsSeq === vendorsSequence.current) {
+          vendorsFullLoaded.current = false;
+          setVendors(data.vendors.vendors);
+          setVendorRevision(data.vendors.account_revision || "");
+        }
+        if (
+          !markingRead.current &&
+          unreadGen === unreadGeneration.current &&
+          typeof data.overview.unread_count === "number"
+        ) {
+          setUnread(data.overview.unread_count);
+        }
+        setMe(data.me);
       })
-      .catch((e) => setError(e.message));
+      .catch((e) => {
+        if (!isAbortError(e)) setError(errorMessage(e));
+      });
+    return () => controller.abort();
   }, []);
+
+  // Idle-prefetch /catalog for admins after first paint so modals open instantly.
+  useEffect(() => {
+    if (!isAdmin || catalogSource) return;
+    let cancelled = false;
+    const start = () => {
+      if (!cancelled) void ensureCatalog();
+    };
+    const ric = (
+      window as Window & {
+        requestIdleCallback?: (
+          cb: () => void,
+          opts?: { timeout: number },
+        ) => number;
+        cancelIdleCallback?: (id: number) => void;
+      }
+    ).requestIdleCallback;
+    const cic = (
+      window as Window & { cancelIdleCallback?: (id: number) => void }
+    ).cancelIdleCallback;
+    if (typeof ric === "function") {
+      const id = ric(start, { timeout: 1500 });
+      return () => {
+        cancelled = true;
+        cic?.(id);
+      };
+    }
+    const timer = setTimeout(start, 400);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [isAdmin, catalogSource, ensureCatalog]);
 
   useEffect(() => {
     const clear = () => {
       setCsrf("");
       setMe(null);
+      setBootstrapAccountState(null);
       setOverview(null);
       setVendors([]);
+      vendorsFullLoaded.current = false;
+      ++vendorsSequence.current;
       setVendorManager(null);
       setCatalog(null);
+      setCatalogError("");
+      setCatalogLoading(false);
+      catalogPromiseRef.current = null;
       setHistory({ cycles: [] });
+      setHistoryLoaded(false);
       setDeletions([]);
+      setDeletionsLoaded(false);
       ++refreshSequence.current;
       ++inboxSequence.current;
-      setOrders([]);
-      setBalances([]);
-      setPayments([]);
+      setOrdersData({ scope: null, items: [] });
+      setBalancesData({ scope: null, items: [] });
+      setPaymentsData({ scope: null, items: [] });
       setExpenses([]);
+      setExpensesLoaded(false);
       setInboxItems([]);
       setInboxLoading(false);
       setUnread(0);
       markingRead.current = false;
+      ++unreadGeneration.current;
       setForm(null);
       setSettlement(null);
       closeDetail();
@@ -292,33 +511,38 @@ export function App() {
   }, []);
 
   const refreshing = useRef(false);
-  async function refresh(background = false) {
+  async function refresh(background = false, throwOnError = false) {
     if (!me) return;
+    if (background && refreshing.current) return;
     refreshing.current = true;
     const sequence = ++refreshSequence.current;
+    const unreadGen = unreadGeneration.current;
     const scope = tab === "bills" ? "mine" : "all";
     const needOverview =
       !overviewSource || tab !== "manage" || manageTab === "cycles";
     const needCatalog =
       !!isAdmin &&
-      (!catalogSource ||
-        !!form ||
+      (!!form ||
         !!vendorManager ||
         !!settlement ||
-        (!background &&
+        (!!catalogSource &&
+          !background &&
           (tab === "accounts" ||
             (tab === "manage" && manageTab === "cycles"))));
+    const needFullVendors =
+      !!isAdmin &&
+      (!!vendorManager || (tab === "manage" && manageTab === "cycles"));
     const needVendors =
-      (tab === "accounts" && (!background || costView === "accounts")) ||
-      (!!isAdmin &&
-        ((tab === "manage" && manageTab === "cycles") ||
-          !!vendorManager ||
-          !!settlement));
+      needFullVendors ||
+      (tab === "accounts" && costView === "accounts") ||
+      (!!isAdmin && !!settlement);
+    const vendorsPath = needFullVendors ? "/vendors" : "/vendors?view=summary";
+    const vendorsSeq = needVendors ? ++vendorsSequence.current : 0;
     const needOrders =
       tab === "bills" || (tab === "manage" && manageTab === "orders");
     const needReceivable = tab === "receivable";
     const needExpenses =
-      (tab === "accounts" && (!background || costView === "expenses")) ||
+      (tab === "accounts" && costView === "expenses") ||
       !!form?.expense ||
       !!form?.newExpense ||
       !!settlement?.expenseIds.length;
@@ -339,7 +563,7 @@ export function App() {
         needOverview ? api<Overview>("/overview") : Promise.resolve(null),
         needCatalog ? api<Catalog>("/catalog") : Promise.resolve(null),
         needVendors
-          ? api<{ vendors: Vendor[]; account_revision?: string }>("/vendors")
+          ? api<{ vendors: Vendor[]; account_revision?: string }>(vendorsPath)
           : Promise.resolve(null),
         needReceivable
           ? api<{ balances: NetBalance[] }>(
@@ -369,28 +593,54 @@ export function App() {
       ]);
       if (sequence !== refreshSequence.current) return;
       if (data) {
-        setOverview(data);
-        if (!markingRead.current && typeof data.unread_count === "number") {
+        setIfChanged(setOverview, data);
+        if (
+          !markingRead.current &&
+          unreadGen === unreadGeneration.current &&
+          typeof data.unread_count === "number"
+        ) {
           setUnread(data.unread_count);
         }
       }
-      if (accounts) setCatalog(accounts);
-      if (supplierData) {
-        setVendors(supplierData.vendors);
+      if (accounts) setIfChanged(setCatalog, accounts);
+      if (
+        supplierData &&
+        vendorsSeq === vendorsSequence.current &&
+        (needFullVendors || !needFullVendorsRef.current)
+      ) {
+        vendorsFullLoaded.current = needFullVendors;
+        setIfChanged(setVendors, supplierData.vendors);
         setVendorRevision(supplierData.account_revision || "");
       }
-      if (receivableNet) setBalances(receivableNet.balances);
+      if (receivableNet) {
+        setIfChanged(setBalancesData, {
+          scope: "receivable",
+          items: receivableNet.balances,
+        });
+      }
       if (orderBundle) {
         const [raw, net, paid] = orderBundle;
-        setOrders(raw.orders);
-        setBalances(net.balances);
-        setPayments(paid.payments);
+        setIfChanged(setOrdersData, { scope, items: raw.orders });
+        setIfChanged(setBalancesData, { scope, items: net.balances });
+        setIfChanged(setPaymentsData, { scope, items: paid.payments });
       }
-      if (expenseResult) setExpenses(expenseResult.expenses);
-      if (past) setHistory(past);
-      if (jobs) setDeletions(jobs.items);
+      if (expenseResult) {
+        setIfChanged(setExpenses, expenseResult.expenses);
+        setExpensesLoaded(true);
+      }
+      if (past) {
+        setIfChanged(setHistory, past);
+        setHistoryLoaded(true);
+      }
+      if (jobs) {
+        setIfChanged(setDeletions, jobs.items);
+        setDeletionsLoaded(true);
+      }
     } catch (e) {
-      if (sequence === refreshSequence.current) setError((e as Error).message);
+      if (sequence === refreshSequence.current && !isAbortError(e)) {
+        setError(errorMessage(e));
+      }
+      if (throwOnError) throw e;
     } finally {
       if (sequence === refreshSequence.current) refreshing.current = false;
     }
@@ -400,7 +650,11 @@ export function App() {
   latestRefresh.current = refresh;
   useEffect(() => {
     if (!me) return;
-    if (!(tab === "manage" && manageTab === "audit" && overviewSource)) {
+    const skipInitialFetch =
+      bootstrappedRef.current && tab === "accounts" && costView === "accounts";
+    if (skipInitialFetch) {
+      bootstrappedRef.current = false;
+    } else if (!(tab === "manage" && manageTab === "audit" && overviewSource)) {
       void latestRefresh.current(false);
     }
     const poll = (background: boolean) => {
@@ -422,6 +676,7 @@ export function App() {
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [me, tab, manageTab, costView]);
+
   const discoveredAccounts = useRef("");
   useEffect(() => {
     const canRefreshOverview =
@@ -439,7 +694,7 @@ export function App() {
       .sort((a, b) => a - b)
       .join(",");
     if (added && added !== discoveredAccounts.current)
-      void latestRefresh.current();
+      void latestRefresh.current(false);
     discoveredAccounts.current = added;
   }, [accountState, overviewSource, tab, manageTab]);
 
@@ -510,12 +765,13 @@ export function App() {
   );
   const beginSettlement = useCallback(
     (ids: number[]) => {
+      void ensureCatalog();
       setSettlement({
         ids: expandVendorSelection(ids, openVendorPeriods),
         expenseIds: [],
       });
     },
-    [openVendorPeriods],
+    [openVendorPeriods, ensureCatalog],
   );
   const toggle = useCallback((id: number) => {
     setSelected((s) =>
@@ -531,21 +787,32 @@ export function App() {
     );
   }, []);
   const handleManageVendor = useCallback(
-    (id?: number, action?: Exclude<GroupAction, "create">) =>
-      setVendorManager({ id, action }),
-    [],
+    (id?: number, action?: GroupAction) => {
+      needFullVendorsRef.current = true;
+      void ensureCatalog();
+      void loadFullVendors();
+      setVendorManager({ id, action });
+    },
+    [ensureCatalog, loadFullVendors],
   );
   const handleUpgradeAccount = useCallback(
-    (upgrade: Account) => setForm({ upgrade }),
-    [],
+    (upgrade: Account) => {
+      void ensureCatalog();
+      setForm({ upgrade });
+    },
+    [ensureCatalog],
   );
   const handleEditAccountCycle = useCallback(
-    (account: Account, cycle?: Cycle) =>
-      setForm({ account, ...(cycle ? { cycle } : {}) }),
-    [],
+    (account: Account, cycle?: Cycle) => {
+      void ensureCatalog();
+      setForm({ account, ...(cycle ? { cycle } : {}) });
+    },
+    [ensureCatalog],
   );
 
   async function run(action: () => Promise<unknown>, message = "已保存") {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError("");
     try {
@@ -553,15 +820,16 @@ export function App() {
       setConfirm(null);
       setSelected([]);
       setToast(message);
-      await refresh();
+      await refresh(false);
     } catch (e) {
-      setError((e as Error).message);
+      setError(errorMessage(e));
       if (e instanceof ApiError && e.status === 409) {
         setConfirm(null);
         closeDetail();
-        await refresh();
+        await refresh(false);
       }
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
@@ -574,41 +842,52 @@ export function App() {
     setSettlement(null);
     setSelected([]);
     setToast(message || "已保存");
-    await Promise.all([refreshAccountState(), refresh()]);
+    await Promise.all([refreshAccountState(), refresh(false)]);
+  }
+
+  function markInboxAsRead(previousUnread: number) {
+    if (markingRead.current) return;
+    markingRead.current = true;
+    const gen = ++unreadGeneration.current;
+    setUnread(0);
+    void api("/inbox/read", "POST")
+      .then(() => {
+        if (gen !== unreadGeneration.current) return;
+        markingRead.current = false;
+        ++unreadGeneration.current;
+      })
+      .catch((e) => {
+        if (gen !== unreadGeneration.current) return;
+        markingRead.current = false;
+        if (!mountedRef.current) return;
+        setUnread(previousUnread);
+        setError(errorMessage(e));
+        void latestRefresh.current(false);
+      });
   }
 
   function openInbox() {
     setShowInbox(true);
     const ticket = ++inboxSequence.current;
     setInboxLoading(true);
+    const initialUnread = unread;
+    if (initialUnread > 0) {
+      markInboxAsRead(initialUnread);
+    }
     void api<{ items: InboxItem[]; unread: number }>("/inbox")
       .then((res) => {
         if (ticket !== inboxSequence.current) return;
         setInboxItems(res.items);
-        if (!markingRead.current && unread === 0 && res.unread > 0) {
-          setUnread(0);
-          void api("/inbox/read", "POST").catch(() => {});
+        if (res.unread > 0 && initialUnread === 0) {
+          markInboxAsRead(res.unread);
         }
       })
       .catch((e) => {
-        if (ticket === inboxSequence.current) setError((e as Error).message);
+        if (ticket === inboxSequence.current) setError(errorMessage(e));
       })
       .finally(() => {
         if (ticket === inboxSequence.current) setInboxLoading(false);
       });
-
-    if (unread > 0) {
-      setUnread(0);
-      markingRead.current = true;
-      void api("/inbox/read", "POST")
-        .catch(() => {
-          markingRead.current = false;
-          void latestRefresh.current(false);
-        })
-        .finally(() => {
-          markingRead.current = false;
-        });
-    }
   }
 
   const showOrder = useCallback(async (id: number) => {
@@ -621,7 +900,7 @@ export function App() {
       }>(`/orders/${id}`);
       if (ticket === detailSequence.current) setDetail(value);
     } catch (e) {
-      if (ticket === detailSequence.current) setError((e as Error).message);
+      if (ticket === detailSequence.current) setError(errorMessage(e));
     }
   }, []);
   const showCycle = useCallback(async (id: number) => {
@@ -630,16 +909,39 @@ export function App() {
       const snapshot = await api<Calculation>(`/cycles/${id}`);
       if (ticket === detailSequence.current) setDetail({ snapshot });
     } catch (e) {
-      if (ticket === detailSequence.current) setError((e as Error).message);
+      if (ticket === detailSequence.current) setError(errorMessage(e));
     }
   }, []);
   const openConfirm = useCallback((next: ConfirmState) => {
     setError("");
     setConfirm(next);
   }, []);
+  const billScope = tab === "bills" ? "mine" : "all";
+  const scopedOrders = useMemo(
+    () => (ordersData.scope === billScope ? ordersData.items : []),
+    [ordersData, billScope],
+  );
+  const scopedBalances = useMemo(
+    () => (balancesData.scope === billScope ? balancesData.items : []),
+    [balancesData, billScope],
+  );
+  const scopedPayments = useMemo(
+    () => (paymentsData.scope === billScope ? paymentsData.items : []),
+    [paymentsData, billScope],
+  );
+  const receivableBalances = useMemo(
+    () => (balancesData.scope === "receivable" ? balancesData.items : []),
+    [balancesData],
+  );
+  const billsLoading =
+    ordersData.scope !== billScope ||
+    balancesData.scope !== billScope ||
+    paymentsData.scope !== billScope;
+  const receivableLoading = balancesData.scope !== "receivable";
+
   const orderAction = useCallback(
     (o: Order) => {
-      const group = orders.filter((row) =>
+      const group = scopedOrders.filter((row) =>
         o.batch_id ? row.batch_id === o.batch_id : row.id === o.id,
       );
       openConfirm({
@@ -651,7 +953,7 @@ export function App() {
           }),
       });
     },
-    [orders, openConfirm],
+    [scopedOrders, openConfirm],
   );
   const showNetting = useCallback(async (value: NetBalance | NetPayment) => {
     const ticket = ++detailSequence.current;
@@ -663,7 +965,7 @@ export function App() {
       const netting = await api<NetDetail>(path);
       if (ticket === detailSequence.current) setDetail({ netting });
     } catch (e) {
-      if (ticket === detailSequence.current) setError((e as Error).message);
+      if (ticket === detailSequence.current) setError(errorMessage(e));
     }
   }, []);
   const payNetting = useCallback(
@@ -721,20 +1023,28 @@ export function App() {
     [openConfirm],
   );
   const editExpense = useCallback(
-    (expense: ExpenseCalculation) => setForm({ expense }),
-    [],
+    (expense: ExpenseCalculation) => {
+      void ensureCatalog();
+      setForm({ expense });
+    },
+    [ensureCatalog],
   );
   const settleExpense = useCallback(
-    (expenseId: number) =>
+    (expenseId: number) => {
+      void ensureCatalog();
       setSettlement({
         ids: [],
         expenseIds: [expenseId],
-      }),
-    [],
+      });
+    },
+    [ensureCatalog],
   );
   const handleManageCycleEdit = useCallback(
-    (cycle: Cycle) => setForm({ cycle }),
-    [],
+    (cycle: Cycle) => {
+      void ensureCatalog();
+      setForm({ cycle });
+    },
+    [ensureCatalog],
   );
   const voidCycle = useCallback(
     (c: Cycle) =>
@@ -826,6 +1136,7 @@ export function App() {
   );
   const billPage =
     tab === "bills" || (tab === "manage" && manageTab === "orders");
+  const manageCyclesPage = tab === "manage" && manageTab === "cycles";
   const receivablePage = tab === "receivable";
   const availableCycles = useMemo(() => {
     const map = new Map<number, Cycle>();
@@ -848,7 +1159,14 @@ export function App() {
     for (const cycle of history.cycles) put(cycle);
     for (const v of vendors)
       for (const p of v.periods)
-        for (const c of p.members || []) put(currentCycle(c));
+        for (const c of p.members || [])
+          put(
+            currentCycle(
+              p.status === "open" && "bill_end" in p
+                ? { ...c, bill_end: p.bill_end ?? null }
+                : c,
+            ),
+          );
     return map;
   }, [overview, history.cycles, vendors, currentCycle]);
   const settleSelection = useMemo(
@@ -878,470 +1196,608 @@ export function App() {
     ),
   ];
 
+  const waitingForCatalog =
+    Boolean(form || vendorManager || settlement) && !catalog;
+  const closeCatalogPending = () => {
+    setForm(null);
+    setVendorManager(null);
+    setSettlement(null);
+    setCatalogError("");
+  };
+
   return (
-    <div className="app">
-      <header className="topbar">
-        <div className="brand">
-          <div
-            className="brand-icon"
-            aria-hidden="true"
-            dangerouslySetInnerHTML={{ __html: settlementIcon }}
-          />
-          <h1>结算中心</h1>
-          <span className="app-version">{formatVersion(me?.version)}</span>
-        </div>
-        <div className="header-right">
-          {me && (
-            <span className="identity">
-              <span className="identity-name">{me.name}</span>
-              <small>{isAdmin ? "管理员" : "成员"}</small>
-            </span>
-          )}
-          <button
-            className="icon-button bell"
-            aria-label="通知"
-            onClick={openInbox}
-          >
-            <Bell size={19} />
-            {unread > 0 && <span>{Math.min(unread, 99)}</span>}
-          </button>
-        </div>
-      </header>
-      <nav className="tabs" aria-label="结算导航">
-        {[
-          { key: "accounts", title: "账号成本", icon: Layers3 },
-          { key: "bills", title: "我的账单", icon: Wallet },
-          { key: "receivable", title: "收款", icon: ArrowDownLeft },
-          ...(isAdmin
-            ? [{ key: "manage", title: "管理", icon: Settings2 }]
-            : []),
-        ].map((t) => (
-          <button
-            key={t.key}
-            className={tab === t.key ? "active" : ""}
-            onClick={() => move(t.key)}
-          >
-            <t.icon size={16} />
-            {t.title}
-          </button>
-        ))}
-      </nav>
-      <main>
-        {topAlerts.map((msg) => (
-          <FormError key={msg} error={msg} />
-        ))}
-        {!me ? (
-          <Empty text={error ? "从 Sub2API 菜单重新进入" : "正在验证登录…"} />
-        ) : !overview ? (
-          <Empty text="正在读取账目…" />
-        ) : (
-          <>
-            {tab !== "manage" && !receivablePage && (
-              <section className="balance-strip">
-                <div className="balance-main">
-                  <span>待付款</span>
-                  <strong>{money(overview.pending_fen)}</strong>
-                </div>
-                <div>
-                  <span>预计待付</span>
-                  <strong>
-                    {overview.estimated_fen === null
-                      ? "—"
-                      : money(overview.estimated_fen)}
-                  </strong>
-                  {overview.vendor_totals?.some((p) =>
-                    p.members.some((m) => m.allocation_pending),
-                  ) && <small>待账单拆分</small>}
-                </div>
-                <div>
-                  <span>待收款</span>
-                  <strong>{money(overview.receivable_fen)}</strong>
-                </div>
-              </section>
-            )}
-            {tab === "accounts" && (
-              <div
-                className="segments cost-tabs"
-                role="tablist"
-                aria-label="成本类型"
-              >
-                <button
-                  className={costView === "accounts" ? "active" : ""}
-                  onClick={() => {
-                    closeDetail();
-                    setCostView("accounts");
-                    setQuery("");
-                    setSelected([]);
-                  }}
-                  role="tab"
-                  aria-selected={costView === "accounts"}
-                >
-                  账号费用
-                </button>
-                <button
-                  className={costView === "expenses" ? "active" : ""}
-                  onClick={() => {
-                    closeDetail();
-                    setCostView("expenses");
-                    setQuery("");
-                    setSelected([]);
-                  }}
-                  role="tab"
-                  aria-selected={costView === "expenses"}
-                >
-                  固定费用
-                </button>
+    <div className="app-shell">
+      <div className="app-header">
+        <header className="topbar">
+          <div className="topbar-inner">
+            <div className="brand">
+              <div className="brand-icon" aria-hidden="true">
+                <SettlementLogo size={21} />
               </div>
-            )}
-            {tab === "manage" && <OperationStatus />}
-            {tab === "manage" && (
-              <div className="segments manage-tabs">
-                {[
-                  ["cycles", "周期"],
-                  ["orders", "全部订单"],
-                  ["audit", "操作记录"],
-                  ["deletions", "账号删除"],
-                ].map(([key, text]) => (
+              <h1>结算中心</h1>
+              <span className="app-version">{formatVersion(me?.version)}</span>
+            </div>
+            <div className="header-right">
+              {me && (
+                <span className="identity">
+                  <span className="identity-name">{me.name}</span>
+                  <small>{isAdmin ? "管理员" : "成员"}</small>
+                </span>
+              )}
+              <button
+                className="icon-button bell"
+                aria-label="通知"
+                onClick={openInbox}
+              >
+                <Bell size={19} />
+                {unread > 0 && <span>{Math.min(unread, 99)}</span>}
+              </button>
+            </div>
+          </div>
+        </header>
+        <nav className="tabs" aria-label="结算导航">
+          <div className="tabs-inner">
+            {[
+              { key: "accounts", title: "账号成本", icon: Layers3 },
+              { key: "bills", title: "我的账单", icon: Wallet },
+              { key: "receivable", title: "收款", icon: ArrowDownLeft },
+              ...(isAdmin
+                ? [{ key: "manage", title: "管理", icon: Settings2 }]
+                : []),
+            ].map((t) => (
+              <button
+                key={t.key}
+                className={tab === t.key ? "active" : ""}
+                aria-current={tab === t.key ? "page" : undefined}
+                onClick={() => move(t.key)}
+              >
+                <t.icon size={16} />
+                {t.title}
+              </button>
+            ))}
+          </div>
+        </nav>
+      </div>
+      <div className="app">
+        <main>
+          {topAlerts.map((msg) => (
+            <FormError key={msg} error={msg} />
+          ))}
+          {!me ? (
+            error ? (
+              <Empty text="从 Sub2API 菜单重新进入" />
+            ) : (
+              <SkeletonTable rows={4} />
+            )
+          ) : !overview ? (
+            <SkeletonTable rows={4} />
+          ) : (
+            <>
+              {tab !== "manage" && !receivablePage && (
+                <section className="balance-strip">
                   <button
-                    key={key}
-                    className={manageTab === key ? "active" : ""}
+                    type="button"
+                    className="balance-card balance-main"
+                    onClick={() => move("bills")}
+                  >
+                    <span>待付款</span>
+                    <strong
+                      className={
+                        overview.pending_fen === 0 ? "amount-zero" : undefined
+                      }
+                    >
+                      {money(overview.pending_fen)}
+                    </strong>
+                  </button>
+                  <div className="balance-card">
+                    <span>预计待付</span>
+                    <strong
+                      className={
+                        overview.estimated_fen === 0 ? "amount-zero" : undefined
+                      }
+                    >
+                      {overview.estimated_fen === null
+                        ? "—"
+                        : money(overview.estimated_fen)}
+                    </strong>
+                    {overview.vendor_totals?.some((p) =>
+                      p.members.some((m) => m.allocation_pending),
+                    ) && <small>待账单拆分</small>}
+                  </div>
+                  <button
+                    type="button"
+                    className="balance-card"
+                    onClick={() => move("receivable")}
+                  >
+                    <span>待收款</span>
+                    <strong
+                      className={
+                        overview.receivable_fen === 0
+                          ? "amount-zero"
+                          : undefined
+                      }
+                    >
+                      {money(overview.receivable_fen)}
+                    </strong>
+                  </button>
+                </section>
+              )}
+              {tab === "accounts" && (
+                <div
+                  className="segments cost-tabs"
+                  role="group"
+                  aria-label="成本类型"
+                >
+                  <button
+                    className={costView === "accounts" ? "active" : ""}
                     onClick={() => {
                       closeDetail();
-                      setManageTab(key);
-                      setSelected([]);
-                      setFilter("all");
+                      setCostView("accounts");
                       setQuery("");
+                      setSelected([]);
                     }}
+                    aria-pressed={costView === "accounts"}
                   >
-                    {text}
+                    账号费用
                   </button>
-                ))}
-              </div>
-            )}
-            {(tab === "accounts" || billPage) && (
-              <div className="toolbar">
-                <div className="search">
-                  <Search size={16} />
-                  <input
-                    placeholder={
-                      tab === "accounts"
-                        ? costView === "expenses"
-                          ? "搜索固定费用"
-                          : "搜索账号"
-                        : "搜索订单、账号或用户"
-                    }
-                    aria-label="搜索"
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                  />
-                </div>
-                {(tab !== "accounts" || costView === "accounts") && (
-                  <Select
-                    className="filter"
-                    aria-label="状态筛选"
-                    value={filter}
-                    onChange={(e) => {
-                      setFilter(e.target.value);
-                      if (tab === "accounts") {
-                        const openIds = new Set([
-                          ...(overview?.accounts.flatMap((a) =>
-                            a.cycle?.status === "open" ? [a.cycle.id] : [],
-                          ) || []),
-                          ...vendors.flatMap(
-                            (v) =>
-                              currentPeriod(v)?.members?.map((c) => c.id) || [],
-                          ),
-                        ]);
-                        setSelected((prev) =>
-                          prev.filter((id) => openIds.has(id)),
-                        );
-                      } else {
-                        setSelected([]);
-                      }
+                  <button
+                    className={costView === "expenses" ? "active" : ""}
+                    onClick={() => {
+                      closeDetail();
+                      setCostView("expenses");
+                      setQuery("");
+                      setSelected([]);
                     }}
+                    aria-pressed={costView === "expenses"}
                   >
-                    {(tab === "accounts"
-                      ? [
-                          ["all", "全部账号"],
-                          ["open", "进行中"],
-                          ...(isAdmin
-                            ? [
-                                ["unconfigured", "待配置"],
-                                ["free", "免费资源"],
-                              ]
-                            : []),
-                        ]
-                      : [
-                          ["all", "全部状态"],
-                          ["pending", "待付款"],
-                          ["submitted", "待管理员处理"],
-                          ["paid", "已结清"],
-                          ["void", "已作废"],
-                        ]
-                    ).map(([v, label]) => (
-                      <option value={v} key={v}>
-                        {label}
-                      </option>
-                    ))}
-                  </Select>
-                )}
-                <div className="toolbar-actions">
-                  {tab === "accounts" &&
-                    costView === "accounts" &&
-                    isAdmin &&
-                    selectableCycleIds.length > 0 &&
-                    !allVisibleSelected && (
+                    固定费用
+                  </button>
+                </div>
+              )}
+              {tab === "manage" && (
+                <Suspense fallback={null}>
+                  <OperationStatus />
+                </Suspense>
+              )}
+              {tab === "manage" && (
+                <div
+                  className="segments manage-tabs"
+                  role="group"
+                  aria-label="管理视图"
+                >
+                  {[
+                    ["cycles", "周期"],
+                    ["orders", "全部订单"],
+                    ["audit", "操作记录"],
+                    ["deletions", "账号删除"],
+                  ].map(([key, text]) => (
+                    <button
+                      key={key}
+                      aria-pressed={manageTab === key}
+                      className={manageTab === key ? "active" : ""}
+                      onClick={() => {
+                        closeDetail();
+                        setManageTab(key);
+                        setSelected([]);
+                        setFilter("all");
+                        setQuery("");
+                      }}
+                    >
+                      {text}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {(tab === "accounts" || billPage || manageCyclesPage) && (
+                <div className="toolbar">
+                  <div className="search">
+                    <Search size={16} />
+                    <input
+                      placeholder={
+                        tab === "accounts"
+                          ? costView === "expenses"
+                            ? "搜索固定费用"
+                            : "搜索账号"
+                          : manageCyclesPage
+                            ? "搜索周期或账号"
+                            : "搜索订单、账号或用户"
+                      }
+                      aria-label="搜索"
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                    />
+                    {query && (
                       <button
                         type="button"
-                        className="text-button"
-                        onClick={() =>
-                          setSelected((prev) => [
-                            ...new Set([...prev, ...selectableCycleIds]),
-                          ])
+                        className="search-clear"
+                        aria-label="清空搜索"
+                        onClick={() => setQuery("")}
+                      >
+                        <X size={14} />
+                      </button>
+                    )}
+                  </div>
+                  {(tab !== "accounts" || costView === "accounts") && (
+                    <Select
+                      className="filter"
+                      aria-label="状态筛选"
+                      value={filter}
+                      onChange={(e) => {
+                        setFilter(e.target.value);
+                        if (tab === "accounts") {
+                          const openIds = new Set([
+                            ...(overview?.accounts.flatMap((a) =>
+                              a.cycle?.status === "open" ? [a.cycle.id] : [],
+                            ) || []),
+                            ...vendors.flatMap(
+                              (v) =>
+                                currentPeriod(v)?.members?.map((c) => c.id) ||
+                                [],
+                            ),
+                          ]);
+                          setSelected((prev) =>
+                            prev.filter((id) => openIds.has(id)),
+                          );
+                        } else {
+                          setSelected([]);
                         }
-                      >
-                        全选
-                      </button>
-                    )}
-                  {tab === "accounts" &&
-                    costView === "accounts" &&
-                    isAdmin && (
-                      <button
-                        className="button"
-                        disabled={!catalog}
-                        onClick={() => setVendorManager({ action: "create" })}
-                      >
-                        新建账号组
-                      </button>
-                    )}
-                  {tab === "accounts" &&
-                    costView === "accounts" &&
-                    isAdmin &&
-                    selected.length > 0 && (
-                      <>
-                        <button
-                          className="button primary"
-                          disabled={!catalog}
-                          onClick={() => beginSettlement(selected)}
-                        >
-                          批量结算 ({selected.length})
-                        </button>
+                      }}
+                    >
+                      {(tab === "accounts"
+                        ? [
+                            ["all", "全部账号"],
+                            ["open", "进行中"],
+                            ...(isAdmin
+                              ? [
+                                  ["unconfigured", "待配置"],
+                                  ["free", "免费资源"],
+                                ]
+                              : []),
+                          ]
+                        : manageCyclesPage
+                          ? [
+                              ["all", "全部周期"],
+                              ["open", "进行中"],
+                              ["settled", "已结算"],
+                            ]
+                          : [
+                              ["all", "全部状态"],
+                              ["pending", "待付款"],
+                              ["submitted", "待管理员处理"],
+                              ["paid", "已结清"],
+                              ["void", "已作废"],
+                            ]
+                      ).map(([v, label]) => (
+                        <option value={v} key={v}>
+                          {label}
+                        </option>
+                      ))}
+                    </Select>
+                  )}
+                  <div className="toolbar-actions">
+                    {tab === "accounts" &&
+                      costView === "accounts" &&
+                      isAdmin &&
+                      selectableCycleIds.length > 0 &&
+                      !allVisibleSelected && (
                         <button
                           type="button"
-                          className="text-button"
-                          onClick={() => setSelected([])}
+                          className={
+                            filteredAccounts.length > 0
+                              ? "text-button toolbar-select-all"
+                              : "text-button"
+                          }
+                          onClick={() =>
+                            setSelected((prev) => [
+                              ...new Set([...prev, ...selectableCycleIds]),
+                            ])
+                          }
                         >
-                          清空
+                          全选
                         </button>
-                      </>
-                    )}
-                  {tab === "accounts" &&
-                    costView === "expenses" &&
-                    isAdmin && (
-                      <button
-                        className="button primary"
-                        disabled={!catalog}
-                        onClick={() => setForm({ newExpense: true })}
-                      >
-                        <Plus size={16} />
-                        新增固定费用
-                      </button>
-                    )}
+                      )}
+                    {tab === "accounts" &&
+                      costView === "accounts" &&
+                      isAdmin && (
+                        <button
+                          className="button"
+                          onClick={() =>
+                            handleManageVendor(undefined, "create")
+                          }
+                        >
+                          新建账号组
+                        </button>
+                      )}
+                    {tab === "accounts" &&
+                      costView === "accounts" &&
+                      isAdmin &&
+                      selected.length > 0 && (
+                        <>
+                          <button
+                            className="button primary"
+                            onClick={() => beginSettlement(selected)}
+                          >
+                            批量结算 ({selected.length})
+                          </button>
+                          <button
+                            type="button"
+                            className="text-button"
+                            onClick={() => setSelected([])}
+                          >
+                            清空
+                          </button>
+                        </>
+                      )}
+                    {tab === "accounts" &&
+                      costView === "expenses" &&
+                      isAdmin && (
+                        <button
+                          className="button primary"
+                          onClick={() => {
+                            void ensureCatalog();
+                            setForm({ newExpense: true });
+                          }}
+                        >
+                          <Plus size={16} />
+                          新增固定费用
+                        </button>
+                      )}
+                  </div>
                 </div>
-              </div>
-            )}
-            {tab === "accounts" && costView === "accounts" && (
-              <>
-                <VendorGroups
-                  vendors={vendors}
-                  accounts={overview?.accounts || []}
-                  groups={visibleVendors}
-                  admin={!!isAdmin}
-                  totals={overview?.vendor_totals}
-                  selected={selected}
-                  onToggle={toggleVendorGroup}
-                  query={query}
-                  filter={filter}
-                  onSettle={beginSettlement}
-                  onManage={handleManageVendor}
-                  onDetail={showCycle}
-                />
-                <AccountsTable
-                  accounts={filteredAccounts}
-                  isAdmin={!!isAdmin}
-                  syncError={overview.sync_error}
-                  hasActiveVendors={hasActiveVendors}
-                  selected={selected}
-                  selectableCycleIds={selectableCycleIds}
-                  allVisibleSelected={allVisibleSelected}
-                  onToggleAll={toggleAllVisible}
-                  onToggle={toggle}
-                  onConfirmStart={setStartCycle}
-                  onUpgrade={handleUpgradeAccount}
-                  onEditCycle={handleEditAccountCycle}
-                  onSettle={beginSettlement}
-                  onDetail={showCycle}
-                />
-              </>
-            )}
-            {tab === "accounts" && costView === "expenses" && (
-              <ExpensesList
-                items={filteredExpenses}
-                actorId={me.id}
-                isAdmin={!!isAdmin}
-                onDetail={showExpenseDetail}
-                onVoid={voidExpense}
-                onEdit={editExpense}
-                onSettle={settleExpense}
-              />
-            )}
-            {receivablePage && (
-              <NettingReceivables
-                balances={balances.filter(
-                  (b) => b.creditor_id === me.id && b.amount_fen > 0,
-                )}
-              />
-            )}
-            {billPage && (
-              <NettingList
-                me={me}
-                balances={balances}
-                payments={payments}
-                orders={orders}
-                adminView={tab === "manage"}
-                filter={filter}
-                query={query}
-                busy={busy}
-                onPay={payNetting}
-                onDetail={showNetting}
-                onOrder={showOrder}
-                onLegacyPaid={orderAction}
-              />
-            )}
-            {tab === "manage" && manageTab === "cycles" && (
-              <ManageCyclesTable
-                cycles={history.cycles}
-                archivedVendorIds={archivedVendorIds}
-                onDetail={showCycle}
-                onManageVendor={handleManageVendor}
-                onEditCycle={handleManageCycleEdit}
-                onSettle={beginSettlement}
-                onVoid={voidCycle}
-                onVoidVendor={voidVendorCycle}
-              />
-            )}
-            {tab === "manage" && manageTab === "deletions" && (
-              <DeletionsList
-                deletions={deletions}
-                busy={busy}
-                onRetry={retryDeletion}
-                onCancel={cancelDeletion}
-              />
-            )}
-            {tab === "manage" && manageTab === "audit" && <AuditLog />}
-          </>
+              )}
+              {tab === "accounts" && costView === "accounts" && (
+                <>
+                  <VendorGroups
+                    vendors={vendors}
+                    accounts={overview?.accounts || []}
+                    groups={visibleVendors}
+                    admin={!!isAdmin}
+                    totals={overview?.vendor_totals}
+                    selected={selected}
+                    onToggle={toggleVendorGroup}
+                    query={query}
+                    filter={filter}
+                    onSettle={beginSettlement}
+                    onManage={handleManageVendor}
+                    onDetail={showCycle}
+                  />
+                  <AccountsTable
+                    accounts={filteredAccounts}
+                    isAdmin={!!isAdmin}
+                    syncError={overview.sync_error}
+                    hasActiveVendors={hasActiveVendors}
+                    selected={selected}
+                    selectableCycleIds={selectableCycleIds}
+                    allVisibleSelected={allVisibleSelected}
+                    onToggleAll={toggleAllVisible}
+                    onToggle={toggle}
+                    onConfirmStart={setStartCycle}
+                    onUpgrade={handleUpgradeAccount}
+                    onEditCycle={handleEditAccountCycle}
+                    onSettle={beginSettlement}
+                    onDetail={showCycle}
+                  />
+                </>
+              )}
+              {tab === "accounts" && costView === "expenses" && (
+                <Suspense fallback={<SkeletonList rows={3} />}>
+                  <ExpensesList
+                    items={filteredExpenses}
+                    actorId={me.id}
+                    isAdmin={!!isAdmin}
+                    loading={!expensesLoaded}
+                    onDetail={showExpenseDetail}
+                    onVoid={voidExpense}
+                    onEdit={editExpense}
+                    onSettle={settleExpense}
+                  />
+                </Suspense>
+              )}
+              {receivablePage && (
+                <Suspense fallback={<SkeletonList rows={3} />}>
+                  <NettingReceivables
+                    balances={receivableBalances.filter(
+                      (b) => b.creditor_id === me.id && b.amount_fen > 0,
+                    )}
+                    loading={receivableLoading}
+                  />
+                </Suspense>
+              )}
+              {billPage && (
+                <Suspense fallback={<SkeletonCards count={2} />}>
+                  <NettingList
+                    me={me}
+                    balances={scopedBalances}
+                    payments={scopedPayments}
+                    orders={scopedOrders}
+                    adminView={tab === "manage"}
+                    filter={filter}
+                    query={query}
+                    busy={busy}
+                    loading={billsLoading}
+                    onPay={payNetting}
+                    onDetail={showNetting}
+                    onOrder={showOrder}
+                    onLegacyPaid={orderAction}
+                  />
+                </Suspense>
+              )}
+              {manageCyclesPage && (
+                <Suspense fallback={<SkeletonTable rows={4} />}>
+                  <ManageCyclesTable
+                    cycles={history.cycles}
+                    loading={!historyLoaded}
+                    query={query}
+                    filter={filter}
+                    archivedVendorIds={archivedVendorIds}
+                    onDetail={showCycle}
+                    onManageVendor={handleManageVendor}
+                    onEditCycle={handleManageCycleEdit}
+                    onSettle={beginSettlement}
+                    onVoid={voidCycle}
+                    onVoidVendor={voidVendorCycle}
+                  />
+                </Suspense>
+              )}
+              {tab === "manage" && manageTab === "deletions" && (
+                <Suspense fallback={<SkeletonList rows={3} />}>
+                  <DeletionsList
+                    deletions={deletions}
+                    loading={!deletionsLoaded}
+                    busy={busy}
+                    onRetry={retryDeletion}
+                    onCancel={cancelDeletion}
+                  />
+                </Suspense>
+              )}
+              {tab === "manage" && manageTab === "audit" && (
+                <Suspense fallback={<SkeletonList rows={4} />}>
+                  <AuditLog />
+                </Suspense>
+              )}
+            </>
+          )}
+        </main>
+        {toast && (
+          <div className="toast" role="status">
+            <CircleCheck size={17} />
+            {toast}
+          </div>
         )}
-      </main>
-      {toast && (
-        <div className="toast" role="status">
-          <CircleCheck size={17} />
-          {toast}
-        </div>
-      )}
-      {(form?.expense || form?.newExpense) && catalog && (
-        <ExpenseForm
-          expense={form?.expense}
-          catalog={catalog}
-          done={saved}
-          close={() => setForm(null)}
-        />
-      )}
-      {form && !form.expense && !form.newExpense && catalog && (
-        <CycleForm
-          account={form.upgrade || form.account}
-          cycle={form.cycle}
-          upgrade={!!form.upgrade}
-          catalog={catalog}
-          done={() => {
-            if (form.upgrade) setFilter("all");
-            void saved();
-          }}
-          close={() => setForm(null)}
-        />
-      )}
-      {vendorManager && catalog && (
-        <VendorManager
-          key={`${vendorManager.id ?? "all"}:${vendorManager.action ?? "manage"}`}
-          initialVendorId={vendorManager.id}
-          initialAction={vendorManager.action}
-          vendors={vendors}
-          accounts={overview?.accounts || []}
-          catalog={catalog}
-          close={() => setVendorManager(null)}
-          refresh={refresh}
-        />
-      )}
-      {settlement && catalog && (
-        <SettleForm
-          ids={settleSelection}
-          expenseIds={settlement.expenseIds}
-          expenseRevision={
-            settlement.expenseIds.length
-              ? JSON.stringify(
-                  expenses
-                    .filter((e) => settlement.expenseIds.includes(e.expense.id))
-                    .map((e) => [e.expense.id, e.expense.version]),
-                )
-              : ""
-          }
-          cycles={settleCycles}
-          vendorPeriods={mergedVendorPeriods}
-          archivedVendorIds={archivedVendorIds}
-          catalog={catalog}
-          done={saved}
-          close={() => setSettlement(null)}
-        />
-      )}
-      {startCycle && (
-        <StartConfirmDialog
-          key={startCycle.id}
-          cycle={startCycle}
-          onClose={() => setStartCycle(null)}
-          onConfirmed={async () => {
-            setStartCycle(null);
-            await refresh();
-            setToast("起点已确认");
-          }}
-        />
-      )}
-      {detail && (
-        <DetailDialog
-          detail={detail}
-          currentCycle={currentCycle}
-          onClose={closeDetail}
-        />
-      )}
-      {showInbox && (
-        <InboxDialog
-          items={inboxItems}
-          loading={inboxLoading}
-          onClose={() => setShowInbox(false)}
-          onOpenOrder={(orderId) => void showOrder(orderId)}
-        />
-      )}
-      {confirm && (
-        <ConfirmActionDialog
-          key={confirm.text}
-          confirm={confirm}
-          busy={busy}
-          error={error}
-          onClose={() => {
-            setConfirm(null);
-            setError("");
-          }}
-          onSubmit={(memo) => void run(() => confirm.action(memo))}
-        />
-      )}
+        {waitingForCatalog && (
+          <Modal
+            title={catalogError ? "基础数据加载失败" : "正在加载基础数据"}
+            close={closeCatalogPending}
+          >
+            <div className="form">
+              {catalogError ? (
+                <>
+                  <FormError error={catalogError} />
+                  <div className="modal-footer">
+                    <footer>
+                      <button
+                        type="button"
+                        className="button"
+                        onClick={closeCatalogPending}
+                      >
+                        关闭
+                      </button>
+                      <button
+                        type="button"
+                        className="button primary"
+                        disabled={catalogLoading}
+                        onClick={() => void ensureCatalog()}
+                      >
+                        重试
+                      </button>
+                    </footer>
+                  </div>
+                </>
+              ) : (
+                <SkeletonList rows={3} />
+              )}
+            </div>
+          </Modal>
+        )}
+        <Suspense fallback={null}>
+          {(form?.expense || form?.newExpense) && catalog && (
+            <ExpenseForm
+              expense={form?.expense}
+              catalog={catalog}
+              done={saved}
+              close={() => setForm(null)}
+            />
+          )}
+          {form && !form.expense && !form.newExpense && catalog && (
+            <CycleForm
+              account={form.upgrade || form.account}
+              cycle={form.cycle}
+              upgrade={!!form.upgrade}
+              catalog={catalog}
+              done={() => {
+                if (form.upgrade) setFilter("all");
+                void saved();
+              }}
+              close={() => setForm(null)}
+            />
+          )}
+          {vendorManager && catalog && (
+            <VendorManager
+              key={`${vendorManager.id ?? "all"}:${vendorManager.action ?? "manage"}`}
+              initialVendorId={vendorManager.id}
+              initialAction={vendorManager.action}
+              vendors={vendors}
+              accounts={overview?.accounts || []}
+              catalog={catalog}
+              close={() => setVendorManager(null)}
+              refresh={() => refresh(false, true)}
+            />
+          )}
+          {settlement && catalog && (
+            <SettleForm
+              ids={settleSelection}
+              expenseIds={settlement.expenseIds}
+              expenseRevision={
+                settlement.expenseIds.length
+                  ? JSON.stringify(
+                      expenses
+                        .filter((e) =>
+                          settlement.expenseIds.includes(e.expense.id),
+                        )
+                        .map((e) => [e.expense.id, e.expense.version]),
+                    )
+                  : ""
+              }
+              cycles={settleCycles}
+              vendorPeriods={mergedVendorPeriods}
+              archivedVendorIds={archivedVendorIds}
+              catalog={catalog}
+              done={saved}
+              close={() => setSettlement(null)}
+            />
+          )}
+          {startCycle && (
+            <StartConfirmDialog
+              key={startCycle.id}
+              cycle={startCycle}
+              onClose={() => setStartCycle(null)}
+              onConfirmed={async () => {
+                setStartCycle(null);
+                await refresh(false);
+                setToast("起点已确认");
+              }}
+            />
+          )}
+          {detail && (
+            <DetailDialog
+              detail={detail}
+              currentCycle={currentCycle}
+              onClose={closeDetail}
+            />
+          )}
+          {showInbox && (
+            <InboxDialog
+              items={inboxItems}
+              loading={inboxLoading}
+              onClose={() => setShowInbox(false)}
+              onOpenOrder={(orderId) => void showOrder(orderId)}
+            />
+          )}
+          {confirm && (
+            <ConfirmActionDialog
+              key={confirm.text}
+              confirm={confirm}
+              busy={busy}
+              error={error}
+              onClose={() => {
+                setConfirm(null);
+                setError("");
+              }}
+              onSubmit={(memo) => void run(() => confirm.action(memo))}
+            />
+          )}
+        </Suspense>
+      </div>
     </div>
   );
 }

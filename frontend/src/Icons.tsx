@@ -1,15 +1,18 @@
-import type { ReactNode, SVGProps } from "react";
+import type { ReactNode } from "react";
 
-export type IconProps = Omit<SVGProps<SVGSVGElement>, "width" | "height"> & {
-  size?: number | string;
-  strokeWidth?: number | string;
+export type IconProps = {
+  size?: number;
+  strokeWidth?: number;
+  className?: string;
+  "aria-hidden"?: boolean;
 };
 
-function createIcon(children: ReactNode) {
+function createIcon(children: ReactNode, defaultStrokeWidth = 2) {
   return function Icon({
     size = 24,
-    strokeWidth = 2,
-    ...props
+    strokeWidth = defaultStrokeWidth,
+    className,
+    "aria-hidden": ariaHidden = true,
   }: IconProps) {
     return (
       <svg
@@ -22,14 +25,22 @@ function createIcon(children: ReactNode) {
         strokeWidth={strokeWidth}
         strokeLinecap="round"
         strokeLinejoin="round"
-        aria-hidden={props["aria-hidden"] ?? true}
-        {...props}
+        className={className}
+        aria-hidden={ariaHidden}
       >
         {children}
       </svg>
     );
   };
 }
+
+export const SettlementLogo = createIcon(
+  <>
+    <path d="M18 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h4M7 3v18M10 7h4M10 10h2" />
+    <path d="M12 14h9m-2.5-2.5L21 14l-2.5 2.5M21 19h-9m2.5-2.5L12 19l2.5 2.5" />
+  </>,
+  1.75,
+);
 
 export const ArrowDownLeft = createIcon(
   <>

@@ -151,6 +151,15 @@ fn create_sync(source: &Path, output: &Path) -> Result<()> {
                 &temporary,
                 sqlite::SQLITE_OPEN_READWRITE | sqlite::SQLITE_OPEN_NOMUTEX,
             )?;
+            // Temporary backup file is synced via File::sync_all before hard_link.
+            {
+                let stmt = Statement::prepare(&output, c"PRAGMA synchronous=OFF")?;
+                // SAFETY: prepared statement borrows live output handle.
+                let code = unsafe { sqlite::sqlite3_step(stmt.raw) };
+                if code != sqlite::SQLITE_DONE {
+                    return Err(Error::new(503, "备份初始化失败"));
+                }
+            }
             // SAFETY: both database handles are live and distinct; static main
             // names are NUL-terminated. Transfer owns the returned backup.
             let pointer = unsafe {

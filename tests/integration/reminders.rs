@@ -22,7 +22,7 @@ use tokio::{net::TcpListener, task::JoinHandle};
 
 const SOURCE_FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/http/upstream/source.initial.json"
+    "/tests/fixtures/ledger/legacy-written-source.json"
 );
 const SECRET: &str = "fixture-reminder-secret-with-at-least-32-bytes";
 

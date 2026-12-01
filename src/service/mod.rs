@@ -16,18 +16,483 @@ use crate::{
     time,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Instant,
+};
+use tokio::sync::{Mutex, RwLock, Semaphore, watch};
 
 pub type Db = sqlx::SqliteConnection;
 
+const MAX_OVERVIEW_CYCLE_CACHE: usize = 256;
+const MAX_OVERVIEW_VENDOR_CACHE: usize = 128;
+
 #[derive(Default)]
-pub struct SyncHealthState {
+pub(super) struct SyncHealthState {
     pub last_sync: Option<String>,
     pub last_incremental: Option<String>,
     pub persisted_last_sync: Option<String>,
     pub sync_error: Option<String>,
     pub persisted_at: Option<Instant>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct CycleCacheKey {
+    pub cycle_version: i64,
+    pub root_version: i64,
+    pub cost_fen: i64,
+    pub creditor_id: i64,
+    pub start: String,
+    pub cost_source: String,
+    pub cost_kind: String,
+    pub start_confirmed: bool,
+    pub bill_import_id: i64,
+    pub manual_basis_id: i64,
+    pub bill_end: Option<String>,
+    pub bill_digest: Option<String>,
+    pub bill_allocation_mode: String,
+    pub bill_difference_confirmed: bool,
+    pub has_gap: bool,
+}
+
+impl CycleCacheKey {
+    fn is_strictly_older_than(&self, other: &Self) -> bool {
+        other.cycle_version >= self.cycle_version
+            && other.root_version >= self.root_version
+            && (other.cycle_version > self.cycle_version || other.root_version > self.root_version)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct CachedCycleCalc {
+    pub key: CycleCacheKey,
+    pub fixed_end: bool,
+    pub computed_end: String,
+    pub prev_usage_at: Option<String>,
+    pub next_usage_at: Option<String>,
+    pub result: Value,
+    pub seq: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct VendorCacheKey {
+    pub period_version: i64,
+    pub cost_fen: i64,
+    pub creditor_id: i64,
+    pub start: String,
+    pub start_confirmed: bool,
+    pub bill_import_id: i64,
+    pub manual_basis_id: i64,
+    pub bill_end: Option<String>,
+    pub bill_digest: Option<String>,
+    pub bill_difference_confirmed: bool,
+    pub members: Vec<(i64, i64, i64)>,
+    pub gaps: Vec<(i64, String)>,
+}
+
+impl VendorCacheKey {
+    fn is_strictly_older_than(&self, other: &Self) -> bool {
+        if other.period_version > self.period_version {
+            return true;
+        }
+        other.period_version == self.period_version
+            && other.members.len() == self.members.len()
+            && other
+                .members
+                .iter()
+                .zip(&self.members)
+                .all(|((oa, ocv, orv), (sa, scv, srv))| oa == sa && ocv >= scv && orv >= srv)
+            && other
+                .members
+                .iter()
+                .zip(&self.members)
+                .any(|((_, ocv, orv), (_, scv, srv))| ocv > scv || orv > srv)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct CachedVendorCalc {
+    pub key: VendorCacheKey,
+    pub fixed_end: bool,
+    pub computed_end: String,
+    pub prev_usage_at: Option<String>,
+    pub next_usage_at: Option<String>,
+    pub result: Value,
+    pub seq: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct CachedEndResult {
+    pub computed_end: String,
+    pub prev_usage_at: Option<String>,
+    pub next_usage_at: Option<String>,
+    pub result: Value,
+}
+
+#[derive(Clone)]
+pub(super) enum InflightOutcome {
+    Pending,
+    Completed(Arc<CachedEndResult>),
+    Failed(u16, String),
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum OverviewInflightKey {
+    Cycle {
+        cid: i64,
+        key: CycleCacheKey,
+        fixed_end: bool,
+        fixed_end_value: Option<String>,
+    },
+    Vendor {
+        pid: i64,
+        key: VendorCacheKey,
+        fixed_end: bool,
+        fixed_end_value: Option<String>,
+    },
+}
+
+pub(super) enum OverviewCacheLookup {
+    Hit(Value),
+    Wait(watch::Receiver<InflightOutcome>),
+    Compute(OverviewInflightGuard),
+}
+
+pub(super) struct OverviewInflightGuard {
+    cache: Arc<std::sync::Mutex<OverviewCalcCache>>,
+    key: Box<OverviewInflightKey>,
+    tx: Option<watch::Sender<InflightOutcome>>,
+}
+
+impl OverviewInflightGuard {
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_cycle(
+        mut self,
+        cid: i64,
+        key: CycleCacheKey,
+        fixed_end: bool,
+        computed_end: String,
+        prev_usage_at: Option<String>,
+        next_usage_at: Option<String>,
+        result: Value,
+    ) {
+        let shared = Arc::new(CachedEndResult {
+            computed_end: computed_end.clone(),
+            prev_usage_at: prev_usage_at.clone(),
+            next_usage_at: next_usage_at.clone(),
+            result: result.clone(),
+        });
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.put_cycle(
+                cid,
+                key,
+                fixed_end,
+                computed_end,
+                prev_usage_at,
+                next_usage_at,
+                result,
+            );
+            cache.inflight.remove(self.key.as_ref());
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(InflightOutcome::Completed(shared));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_vendor(
+        mut self,
+        pid: i64,
+        key: VendorCacheKey,
+        fixed_end: bool,
+        computed_end: String,
+        prev_usage_at: Option<String>,
+        next_usage_at: Option<String>,
+        result: Value,
+    ) {
+        let shared = Arc::new(CachedEndResult {
+            computed_end: computed_end.clone(),
+            prev_usage_at: prev_usage_at.clone(),
+            next_usage_at: next_usage_at.clone(),
+            result: result.clone(),
+        });
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.put_vendor(
+                pid,
+                key,
+                fixed_end,
+                computed_end,
+                prev_usage_at,
+                next_usage_at,
+                result,
+            );
+            cache.inflight.remove(self.key.as_ref());
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(InflightOutcome::Completed(shared));
+        }
+    }
+
+    pub fn fail(mut self, err: &Error) {
+        {
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .inflight
+                .remove(self.key.as_ref());
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(InflightOutcome::Failed(err.status, err.message.clone()));
+        }
+    }
+}
+
+impl Drop for OverviewInflightGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .inflight
+                .remove(self.key.as_ref());
+            drop(tx);
+        }
+    }
+}
+
+pub(super) async fn wait_inflight(
+    mut rx: watch::Receiver<InflightOutcome>,
+    fixed_end: bool,
+    end: &str,
+) -> Result<Option<Value>> {
+    let current = rx.borrow().clone();
+    let outcome = match current {
+        InflightOutcome::Pending => {
+            let _ = rx.changed().await;
+            rx.borrow().clone()
+        }
+        done => done,
+    };
+    match outcome {
+        InflightOutcome::Completed(entry) => Ok(cache_end_ok(
+            fixed_end,
+            &entry.computed_end,
+            entry.prev_usage_at.as_deref(),
+            entry.next_usage_at.as_deref(),
+            end,
+        )
+        .then(|| entry.result.clone())),
+        InflightOutcome::Failed(status, message) => Err(Error::new(status, message)),
+        InflightOutcome::Pending => Ok(None),
+    }
+}
+
+fn cache_end_ok(
+    fixed_end: bool,
+    computed_end: &str,
+    prev_usage_at: Option<&str>,
+    next_usage_at: Option<&str>,
+    end: &str,
+) -> bool {
+    if fixed_end {
+        computed_end == end
+    } else if end >= computed_end {
+        next_usage_at.is_none_or(|next| end <= next)
+    } else {
+        prev_usage_at.is_none_or(|prev| end > prev)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct OverviewCalcCache {
+    seq: u64,
+    cycles: HashMap<i64, CachedCycleCalc>,
+    vendors: HashMap<i64, CachedVendorCalc>,
+    inflight: HashMap<OverviewInflightKey, watch::Receiver<InflightOutcome>>,
+}
+
+impl OverviewCalcCache {
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    pub fn begin_cycle(
+        shared: &Arc<std::sync::Mutex<Self>>,
+        cid: i64,
+        key: &CycleCacheKey,
+        end: &str,
+        fixed_end: bool,
+    ) -> OverviewCacheLookup {
+        let mut cache = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.get_cycle(cid, key, end, fixed_end) {
+            return OverviewCacheLookup::Hit(hit);
+        }
+        let inflight_key = OverviewInflightKey::Cycle {
+            cid,
+            key: key.clone(),
+            fixed_end,
+            fixed_end_value: fixed_end.then(|| end.to_owned()),
+        };
+        if let Some(rx) = cache.inflight.get(&inflight_key) {
+            return OverviewCacheLookup::Wait(rx.clone());
+        }
+        let (tx, rx) = watch::channel(InflightOutcome::Pending);
+        cache.inflight.insert(inflight_key.clone(), rx);
+        OverviewCacheLookup::Compute(OverviewInflightGuard {
+            cache: shared.clone(),
+            key: Box::new(inflight_key),
+            tx: Some(tx),
+        })
+    }
+
+    pub fn begin_vendor(
+        shared: &Arc<std::sync::Mutex<Self>>,
+        pid: i64,
+        key: &VendorCacheKey,
+        end: &str,
+        fixed_end: bool,
+    ) -> OverviewCacheLookup {
+        let mut cache = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.get_vendor(pid, key, end, fixed_end) {
+            return OverviewCacheLookup::Hit(hit);
+        }
+        let inflight_key = OverviewInflightKey::Vendor {
+            pid,
+            key: key.clone(),
+            fixed_end,
+            fixed_end_value: fixed_end.then(|| end.to_owned()),
+        };
+        if let Some(rx) = cache.inflight.get(&inflight_key) {
+            return OverviewCacheLookup::Wait(rx.clone());
+        }
+        let (tx, rx) = watch::channel(InflightOutcome::Pending);
+        cache.inflight.insert(inflight_key.clone(), rx);
+        OverviewCacheLookup::Compute(OverviewInflightGuard {
+            cache: shared.clone(),
+            key: Box::new(inflight_key),
+            tx: Some(tx),
+        })
+    }
+
+    pub fn get_cycle(
+        &self,
+        cid: i64,
+        key: &CycleCacheKey,
+        end: &str,
+        fixed_end: bool,
+    ) -> Option<Value> {
+        let entry = self.cycles.get(&cid)?;
+        if entry.key != *key || entry.fixed_end != fixed_end {
+            return None;
+        }
+        cache_end_ok(
+            fixed_end,
+            &entry.computed_end,
+            entry.prev_usage_at.as_deref(),
+            entry.next_usage_at.as_deref(),
+            end,
+        )
+        .then(|| entry.result.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_cycle(
+        &mut self,
+        cid: i64,
+        key: CycleCacheKey,
+        fixed_end: bool,
+        computed_end: String,
+        prev_usage_at: Option<String>,
+        next_usage_at: Option<String>,
+        result: Value,
+    ) {
+        if let Some(existing) = self.cycles.get(&cid)
+            && key.is_strictly_older_than(&existing.key)
+        {
+            return;
+        }
+        if self.cycles.len() >= MAX_OVERVIEW_CYCLE_CACHE
+            && !self.cycles.contains_key(&cid)
+            && let Some((&oldest_id, _)) = self.cycles.iter().min_by_key(|(_, v)| v.seq)
+        {
+            self.cycles.remove(&oldest_id);
+        }
+        let seq = self.next_seq();
+        self.cycles.insert(
+            cid,
+            CachedCycleCalc {
+                key,
+                fixed_end,
+                computed_end,
+                prev_usage_at,
+                next_usage_at,
+                result,
+                seq,
+            },
+        );
+    }
+
+    pub fn get_vendor(
+        &self,
+        pid: i64,
+        key: &VendorCacheKey,
+        end: &str,
+        fixed_end: bool,
+    ) -> Option<Value> {
+        let entry = self.vendors.get(&pid)?;
+        if entry.key != *key || entry.fixed_end != fixed_end {
+            return None;
+        }
+        cache_end_ok(
+            fixed_end,
+            &entry.computed_end,
+            entry.prev_usage_at.as_deref(),
+            entry.next_usage_at.as_deref(),
+            end,
+        )
+        .then(|| entry.result.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_vendor(
+        &mut self,
+        pid: i64,
+        key: VendorCacheKey,
+        fixed_end: bool,
+        computed_end: String,
+        prev_usage_at: Option<String>,
+        next_usage_at: Option<String>,
+        result: Value,
+    ) {
+        if let Some(existing) = self.vendors.get(&pid)
+            && key.is_strictly_older_than(&existing.key)
+        {
+            return;
+        }
+        if self.vendors.len() >= MAX_OVERVIEW_VENDOR_CACHE
+            && !self.vendors.contains_key(&pid)
+            && let Some((&oldest_id, _)) = self.vendors.iter().min_by_key(|(_, v)| v.seq)
+        {
+            self.vendors.remove(&oldest_id);
+        }
+        let seq = self.next_seq();
+        self.vendors.insert(
+            pid,
+            CachedVendorCalc {
+                key,
+                fixed_end,
+                computed_end,
+                prev_usage_at,
+                next_usage_at,
+                result,
+                seq,
+            },
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -36,7 +501,8 @@ pub struct Service {
     pub source: Source,
     pub inventory: Inventory,
     pub sync_lock: Arc<Mutex<Option<Instant>>>,
-    pub sync_state: Arc<RwLock<SyncHealthState>>,
+    pub(super) sync_state: Arc<RwLock<SyncHealthState>>,
+    pub(super) overview_cache: Arc<std::sync::Mutex<OverviewCalcCache>>,
     pub cpu: Arc<Semaphore>,
 }
 
@@ -57,6 +523,7 @@ impl Service {
             inventory,
             sync_lock: Arc::new(Mutex::new(None)),
             sync_state: Arc::new(RwLock::new(SyncHealthState::default())),
+            overview_cache: Arc::new(std::sync::Mutex::new(OverviewCalcCache::default())),
             cpu: Arc::new(Semaphore::new(
                 std::thread::available_parallelism()
                     .map(usize::from)
@@ -134,35 +601,22 @@ impl Service {
         Ok(())
     }
 
-    pub async fn replay(
-        &self,
-        actor: &Value,
-        key: &str,
-        action: &str,
-        payload: &Value,
-    ) -> Result<Option<Value>> {
-        self.replay_with_raw(actor, key, action, payload, None)
-            .await
-    }
-
-    pub(crate) async fn replay_with_raw(
-        &self,
+    async fn check_idempotency(
+        db: &mut Db,
         actor: &Value,
         key: &str,
         action: &str,
         payload: &Value,
         raw: Option<&Value>,
+        signature: &str,
     ) -> Result<Option<Value>> {
-        valid_key(key)?;
-        let mut db = self.store.conn().await?;
         if let Some(p) = store::optional(
-            &mut db,
-            "SELECT * FROM requests WHERE actor_id=? AND key=?",
+            db,
+            "SELECT signature,response FROM requests WHERE actor_id=? AND key=?",
             &[actor["id"].clone(), json!(key)],
         )
         .await?
         {
-            let signature = digest(&json!([action, payload]));
             if p["signature"] != signature
                 && !crate::input::legacy_signature_matches(
                     text(&p, "signature"),
@@ -176,6 +630,20 @@ impl Service {
             return Ok(Some(serde_json::from_str(text(&p, "response"))?));
         }
         Ok(None)
+    }
+
+    pub(crate) async fn replay_with_raw(
+        &self,
+        actor: &Value,
+        key: &str,
+        action: &str,
+        payload: &Value,
+        raw: Option<&Value>,
+    ) -> Result<Option<Value>> {
+        valid_key(key)?;
+        let signature = digest(&json!([action, payload]));
+        let mut db = self.store.conn().await?;
+        Self::check_idempotency(&mut db, actor, key, action, payload, raw, &signature).await
     }
 
     pub async fn mutate(
@@ -205,24 +673,10 @@ impl Service {
         valid_key(key)?;
         let signature = digest(&json!([action, payload]));
         let mut db = self.store.write().await?;
-        if let Some(p) = store::optional(
-            &mut db,
-            "SELECT * FROM requests WHERE actor_id=? AND key=?",
-            &[actor["id"].clone(), json!(key)],
-        )
-        .await?
+        if let Some(replayed) =
+            Self::check_idempotency(&mut db, actor, key, action, payload, raw, &signature).await?
         {
-            if p["signature"] != signature
-                && !crate::input::legacy_signature_matches(
-                    text(&p, "signature"),
-                    action,
-                    payload,
-                    raw,
-                )
-            {
-                return Err(Error::conflict("操作编号已用于其他请求"));
-            }
-            return Ok(serde_json::from_str(text(&p, "response"))?);
+            return Ok(replayed);
         }
         let (kind, id) = action
             .split_once(':')
@@ -409,4 +863,303 @@ pub async fn require_active_user(db: &mut Db, uid: Value, missing: &str) -> Resu
 }
 pub async fn one(db: &mut Db, sql: &str, args: &[Value]) -> Result<Value> {
     store::one(db, sql, args, "记录不存在").await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_cycle_key() -> CycleCacheKey {
+        CycleCacheKey {
+            cycle_version: 1,
+            root_version: 2,
+            cost_fen: 1000,
+            creditor_id: 1,
+            start: "2025-01-01T00:00:00.000000+00:00".into(),
+            cost_source: "manual".into(),
+            cost_kind: "exact".into(),
+            start_confirmed: true,
+            bill_import_id: 0,
+            manual_basis_id: 0,
+            bill_end: None,
+            bill_digest: None,
+            bill_allocation_mode: "proportional".into(),
+            bill_difference_confirmed: false,
+            has_gap: false,
+        }
+    }
+
+    #[test]
+    fn cache_end_window_enforces_exact_half_open_boundaries() {
+        let computed = "2025-01-10T00:00:00.000000+00:00";
+        let prev = Some("2025-01-09T23:59:59.000000+00:00");
+        let next = Some("2025-01-10T00:00:01.000000+00:00");
+
+        // Fixed end requires exact match.
+        assert!(cache_end_ok(true, computed, prev, next, computed));
+        assert!(!cache_end_ok(
+            true,
+            computed,
+            prev,
+            next,
+            "2025-01-10T00:00:00.500000+00:00"
+        ));
+
+        // Open end >= computed_end hits up to and including next_usage_at (exclusive upper bound).
+        assert!(cache_end_ok(false, computed, prev, next, computed));
+        assert!(cache_end_ok(
+            false,
+            computed,
+            prev,
+            next,
+            "2025-01-10T00:00:01.000000+00:00"
+        ));
+        assert!(!cache_end_ok(
+            false,
+            computed,
+            prev,
+            next,
+            "2025-01-10T00:00:01.000001+00:00"
+        ));
+
+        // Open end < computed_end hits only strictly after prev_usage_at (must still include prev).
+        assert!(cache_end_ok(
+            false,
+            computed,
+            prev,
+            next,
+            "2025-01-09T23:59:59.000001+00:00"
+        ));
+        assert!(!cache_end_ok(
+            false,
+            computed,
+            prev,
+            next,
+            "2025-01-09T23:59:59.000000+00:00"
+        ));
+        assert!(!cache_end_ok(
+            false,
+            computed,
+            prev,
+            next,
+            "2025-01-09T00:00:00.000000+00:00"
+        ));
+
+        // None bounds mean no usage exists on that side.
+        assert!(cache_end_ok(
+            false,
+            computed,
+            None,
+            None,
+            "2024-01-01T00:00:00.000000+00:00"
+        ));
+        assert!(cache_end_ok(
+            false,
+            computed,
+            None,
+            None,
+            "2030-01-01T00:00:00.000000+00:00"
+        ));
+    }
+
+    #[tokio::test]
+    async fn overview_cache_single_flight_reelects_one_leader_on_cancel_and_propagates_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let shared = Arc::new(std::sync::Mutex::new(OverviewCalcCache::default()));
+        let key = sample_cycle_key();
+        let end_leader = "2025-01-10T00:00:00.200000+00:00";
+        let end_earlier_follower = "2025-01-10T00:00:00.100000+00:00";
+
+        // 1. Leader acquires Compute; 5 concurrent followers wait; leader is cancelled (dropped).
+        //    Re-election loop must elect EXACTLY ONE new leader (zero stampede).
+        let guard = match OverviewCalcCache::begin_cycle(&shared, 42, &key, end_leader, false) {
+            OverviewCacheLookup::Compute(g) => g,
+            _ => panic!("expected Compute for first caller"),
+        };
+        let compute_count = Arc::new(AtomicUsize::new(0));
+        let mut followers = tokio::task::JoinSet::new();
+        for _ in 0..5 {
+            let shared = shared.clone();
+            let key = key.clone();
+            let compute_count = compute_count.clone();
+            followers.spawn(async move {
+                let guard = loop {
+                    match OverviewCalcCache::begin_cycle(
+                        &shared,
+                        42,
+                        &key,
+                        end_earlier_follower,
+                        false,
+                    ) {
+                        OverviewCacheLookup::Hit(v) => return Ok::<Value, Error>(v),
+                        OverviewCacheLookup::Wait(rx) => {
+                            if let Some(v) = wait_inflight(rx, false, end_earlier_follower).await? {
+                                return Ok(v);
+                            }
+                        }
+                        OverviewCacheLookup::Compute(g) => break g,
+                    }
+                };
+                compute_count.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                let value =
+                    json!({"total_consumption": "12.34", "allocations": [], "record_count": 3});
+                guard.complete_cycle(
+                    42,
+                    key,
+                    false,
+                    end_earlier_follower.into(),
+                    Some("2025-01-09T00:00:00.000000+00:00".into()),
+                    None,
+                    value.clone(),
+                );
+                Ok(value)
+            });
+        }
+        // Let all 5 followers register Wait before cancelling the leader.
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        drop(guard);
+        while let Some(res) = followers.join_next().await {
+            let v = res.unwrap().unwrap();
+            assert_eq!(v["total_consumption"], "12.34");
+        }
+        assert_eq!(
+            compute_count.load(Ordering::SeqCst),
+            1,
+            "leader cancellation must re-elect exactly one follower without stampeding"
+        );
+        assert!(shared.lock().unwrap().inflight.is_empty());
+
+        // 2. Leader failure propagates to in-flight waiters without caching the error.
+        let mut key_err = sample_cycle_key();
+        key_err.root_version = 3;
+        let err_guard =
+            match OverviewCalcCache::begin_cycle(&shared, 42, &key_err, end_leader, false) {
+                OverviewCacheLookup::Compute(g) => g,
+                _ => panic!("expected Compute for new root_version"),
+            };
+        let rx_err = match OverviewCalcCache::begin_cycle(
+            &shared,
+            42,
+            &key_err,
+            end_earlier_follower,
+            false,
+        ) {
+            OverviewCacheLookup::Wait(rx) => rx,
+            _ => panic!("expected Wait for follower"),
+        };
+        err_guard.fail(&Error::unavailable());
+        let follower_err = wait_inflight(rx_err, false, end_earlier_follower)
+            .await
+            .expect_err("follower must receive leader error");
+        assert_eq!(follower_err.status, 503);
+        assert!(shared.lock().unwrap().inflight.is_empty());
+        assert!(
+            shared
+                .lock()
+                .unwrap()
+                .get_cycle(42, &key_err, end_leader, false)
+                .is_none(),
+            "failed leader must not pollute cache"
+        );
+
+        // 3. Out-of-order completion: slow rev=4 must not overwrite newer rev=5 in cache,
+        //    yet rev=4 waiters still receive their exact rev=4 result directly from wait_inflight.
+        let mut key_old = sample_cycle_key();
+        key_old.root_version = 4;
+        let mut key_new = sample_cycle_key();
+        key_new.root_version = 5;
+        let guard_old =
+            match OverviewCalcCache::begin_cycle(&shared, 42, &key_old, end_leader, false) {
+                OverviewCacheLookup::Compute(g) => g,
+                _ => panic!("expected Compute for rev 4"),
+            };
+        let rx_old = match OverviewCalcCache::begin_cycle(
+            &shared,
+            42,
+            &key_old,
+            end_earlier_follower,
+            false,
+        ) {
+            OverviewCacheLookup::Wait(rx) => rx,
+            _ => panic!("expected Wait for rev 4 follower"),
+        };
+        let guard_new =
+            match OverviewCalcCache::begin_cycle(&shared, 42, &key_new, end_leader, false) {
+                OverviewCacheLookup::Compute(g) => g,
+                _ => panic!("expected Compute for rev 5"),
+            };
+        guard_new.complete_cycle(
+            42,
+            key_new.clone(),
+            false,
+            end_leader.into(),
+            None,
+            None,
+            json!({"total_consumption": "99.00"}),
+        );
+        guard_old.complete_cycle(
+            42,
+            key_old.clone(),
+            false,
+            end_leader.into(),
+            None,
+            None,
+            json!({"total_consumption": "44.00"}),
+        );
+        let old_val = wait_inflight(rx_old, false, end_earlier_follower)
+            .await
+            .unwrap()
+            .expect("rev 4 follower must still receive rev 4 result");
+        assert_eq!(old_val["total_consumption"], "44.00");
+        let cached_new = shared
+            .lock()
+            .unwrap()
+            .get_cycle(42, &key_new, end_leader, false)
+            .expect("cache must retain newer rev 5");
+        assert_eq!(cached_new["total_consumption"], "99.00");
+
+        // 4. Follower whose end crosses next_usage_at misses wait_inflight and re-elects cleanly.
+        let mut key_bound = sample_cycle_key();
+        key_bound.root_version = 6;
+        let guard_b = match OverviewCalcCache::begin_cycle(
+            &shared,
+            42,
+            &key_bound,
+            "2025-01-10T00:00:00.000000+00:00",
+            false,
+        ) {
+            OverviewCacheLookup::Compute(g) => g,
+            _ => panic!("expected Compute"),
+        };
+        let rx_b = match OverviewCalcCache::begin_cycle(
+            &shared,
+            42,
+            &key_bound,
+            "2025-01-10T00:00:02.000000+00:00",
+            false,
+        ) {
+            OverviewCacheLookup::Wait(rx) => rx,
+            _ => panic!("expected Wait"),
+        };
+        guard_b.complete_cycle(
+            42,
+            key_bound.clone(),
+            false,
+            "2025-01-10T00:00:00.000000+00:00".into(),
+            None,
+            Some("2025-01-10T00:00:01.000000+00:00".into()),
+            json!({"record_count": 1}),
+        );
+        assert!(
+            wait_inflight(rx_b, false, "2025-01-10T00:00:02.000000+00:00")
+                .await
+                .unwrap()
+                .is_none(),
+            "follower past next_usage_at must miss and recompute"
+        );
+        assert!(shared.lock().unwrap().inflight.is_empty());
+    }
 }

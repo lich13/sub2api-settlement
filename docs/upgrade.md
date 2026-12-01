@@ -19,6 +19,13 @@ docker compose run --rm --no-deps settlement /app/settlement migrate --check
 
 同一 schema 的兼容版本回滚时，先切回上一个 Rust 版本镜像，保留当前数据库和密钥。跨 schema 回滚须先核对版本兼容性；仅在确认切换后没有新的业务写入时，才能恢复升级前备份，避免丢失新订单或付款记录。同步中断会在下次完整核对时恢复；未完成的外部删除先核验账号状态，不直接重发删除请求。
 
+## v0.15.0：沿用 schema 9 与首屏加速、索引收敛
+
+本版继续沿用 SQLite schema 9（`LATEST = 9`），迁移 1–9 校验值与表结构零变更，无新增版本化数据库迁移，也不重写任何历史订单、分摊快照或对冲记录。首次启动 `v0.15.0` 时，服务会在绑定 HTTP 端口前于写事务内幂等补建 9 条热路径二级与部分索引（`cycle_settlement`、`deletion_status_id`、`notification_user_id`、`session_expires`、`session_user_expires`、`vendor_period_open`、`expense_open`、`order_payer_id`、`order_creditor_id`），并执行 `PRAGMA optimize`；后续重启通过核对 `sqlite_schema` 自动跳过冗余 DDL。
+
+- 新增聚合引导端点 `GET /settlement/api/v1/bootstrap`、预压缩静态资源（`.br` / `.gz`）与动态 JSON gzip 压缩，原有 `/me`、`/overview`、`/vendors`、`/catalog`、`/expenses`、`/accounts/state` 端点与接口契约完全兼容保留。
+- 账务精确算法与历史兼容桥（`delete_scopes`、历史补计、旧迁移与固定向量）保持零破坏；在无依赖新索引或修复的特殊故障时，可保留当前账本与密钥与 `v0.14.0` 镜像平滑切换。
+
 ## v0.14.0：沿用 schema 9 与流程收敛
 
 本版继续沿用 SQLite schema 9（`LATEST = 9`），迁移 1–9 校验值与表结构零变更，无新增版本化数据库迁移，也不重写任何历史订单、分摊快照或对冲记录。首次启动 `v0.14.0` 时，服务会在绑定 HTTP 端口前于写事务内幂等删除 3 个冗余旧索引（`usage_account_time`、`rust_stage_root`、`usage_root_time`）并补建缺失的二级索引；大账本首次启动需预留短暂建索引时间与临时排序空间，后续重启自动跳过。

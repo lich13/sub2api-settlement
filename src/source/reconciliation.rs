@@ -1,6 +1,5 @@
 use super::*;
-use crate::json::digest;
-use num_bigint::BigUint;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 #[derive(serde::Serialize)]
@@ -20,6 +19,33 @@ struct CanonicalSourceRow<'a> {
     upstream_request_id: Option<&'a str>,
     upstream_response_model: Option<&'a str>,
     user_id: i64,
+}
+
+struct ShaWriter(Sha256);
+impl std::io::Write for ShaWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn add_mod_256(acc: &mut [u64; 4], digest: &[u8]) {
+    let words = [
+        u64::from_be_bytes(digest[0..8].try_into().unwrap()),
+        u64::from_be_bytes(digest[8..16].try_into().unwrap()),
+        u64::from_be_bytes(digest[16..24].try_into().unwrap()),
+        u64::from_be_bytes(digest[24..32].try_into().unwrap()),
+    ];
+    let mut carry = false;
+    for i in (0..4).rev() {
+        let (s1, c1) = acc[i].overflowing_add(words[i]);
+        let (s2, c2) = s1.overflowing_add(u64::from(carry));
+        acc[i] = s2;
+        carry = c1 || c2;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,13 +107,16 @@ impl Snapshot {
                 let mut input = FixtureStream::open(stream.path.clone(), Filter::Scopes(None))?;
                 // Commutative record hashes keep memory proportional to buckets,
                 // not usage count. These are rescan hints, never financial digests.
-                type Bucket = (Decimal, i64, BigUint);
-                let mask = (BigUint::from(1u8) << 256usize) - BigUint::from(1u8);
-                let mut buckets: BTreeMap<(i64, String), Bucket> = BTreeMap::new();
+                type Bucket = (Decimal, i64, [u64; 4]);
+                let mut buckets: BTreeMap<(i64, [u8; 10]), Bucket> = BTreeMap::new();
                 while let Some(rows) = input.receiver.recv().await.transpose()? {
                     for row in rows {
-                        let amount = Decimal::parse(&row.amount)?;
-                        let key = (row.account_id, row.created_at[..10].to_owned());
+                        let day_bytes: [u8; 10] = row
+                            .created_at
+                            .as_bytes()
+                            .get(..10)
+                            .and_then(|s| s.try_into().ok())
+                            .ok_or_else(Error::unavailable)?;
                         let canonical = CanonicalSourceRow {
                             account_id: row.account_id,
                             amount: &row.amount,
@@ -105,27 +134,31 @@ impl Snapshot {
                             upstream_response_model: row.detail.upstream_response_model.as_deref(),
                             user_id: row.user_id,
                         };
+                        let mut writer = ShaWriter(Sha256::new());
+                        serde_json::to_writer(&mut writer, &canonical)
+                            .expect("canonical source row is serializable");
+                        let raw_hash = writer.0.finalize();
                         let bucket = buckets
-                            .entry(key)
-                            .or_insert_with(|| (Decimal::zero(), 0, BigUint::from(0u8)));
-                        bucket.0.add(&amount);
+                            .entry((row.account_id, day_bytes))
+                            .or_insert_with(|| (Decimal::zero(), 0, [0u64; 4]));
+                        bucket.0.add_str(&row.amount)?;
                         bucket.1 += 1;
-                        bucket.2 = (&bucket.2
-                            + BigUint::parse_bytes(digest(&canonical).as_bytes(), 16)
-                                .ok_or_else(Error::unavailable)?)
-                            & &mask;
+                        add_mod_256(&mut bucket.2, &raw_hash);
                     }
                 }
                 input.unchanged()?;
                 stream.unchanged()?;
                 Ok(buckets
                     .into_iter()
-                    .map(|((account_id, day), (sum, count, hash))| Fingerprint {
+                    .map(|((account_id, day_bytes), (sum, count, acc))| Fingerprint {
                         account_id,
-                        day,
+                        day: String::from_utf8_lossy(&day_bytes).into_owned(),
                         count,
                         amount: sum.to_string(),
-                        digest: format!("v1:{hash:064x}"),
+                        digest: format!(
+                            "v1:{:016x}{:016x}{:016x}{:016x}",
+                            acc[0], acc[1], acc[2], acc[3]
+                        ),
                     })
                     .collect())
             }

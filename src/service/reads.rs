@@ -4,20 +4,15 @@ use crate::{
     service::{cycles::start_meta, ledger::authorize},
     store::all,
 };
+use std::collections::HashSet;
 impl Service {
-    pub async fn account_state(&self, actor: &Value) -> Result<Value> {
-        let mut state = self.inventory.refresh(false).await;
+    async fn filter_account_state(db: &mut Db, actor: &Value, state: &mut Value) -> Result<()> {
         if text(actor, "role") != "admin" {
-            let mut db = self.store.read().await?;
-            let configured = all(
-                &mut db,
-                "SELECT account_id FROM profiles WHERE kind='paid'",
-                &[],
-            )
-            .await?
-            .iter()
-            .map(|r| int(r, "account_id"))
-            .collect::<std::collections::BTreeSet<_>>();
+            let configured = all(db, "SELECT account_id FROM profiles WHERE kind='paid'", &[])
+                .await?
+                .iter()
+                .map(|r| int(r, "account_id"))
+                .collect::<std::collections::BTreeSet<_>>();
             state["active_ids"] = json!(
                 array(&state["active_ids"])
                     .iter()
@@ -33,7 +28,31 @@ impl Service {
                     .collect::<Vec<_>>()
             );
         }
+        Ok(())
+    }
+    pub async fn account_state(&self, actor: &Value) -> Result<Value> {
+        let (mut state, _) = self.inventory.snapshot_for_read().await;
+        if text(actor, "role") != "admin" {
+            let mut db = self.store.read().await?;
+            Self::filter_account_state(&mut db, actor, &mut state).await?;
+        }
         Ok(state)
+    }
+    pub async fn bootstrap(&self, actor: &Value) -> Result<Value> {
+        let (state, accounts) = self.inventory.active_snapshot().await;
+        let mut db = self.store.read().await?;
+        let overview = self
+            .overview_with_db(&mut db, actor, &state, accounts)
+            .await?;
+        let vendors = Self::vendors_for_bootstrap(&mut db, actor, &state).await?;
+        let mut account_state = state;
+        Self::filter_account_state(&mut db, actor, &mut account_state).await?;
+        Ok(json!({
+            "me": merge(actor.clone(), json!({"version": crate::VERSION})),
+            "overview": overview,
+            "vendors": vendors,
+            "account_state": account_state,
+        }))
     }
     pub async fn catalog(&self, actor: &Value) -> Result<Value> {
         admin(actor)?;
@@ -61,10 +80,20 @@ impl Service {
         )
     }
     pub async fn overview(&self, actor: &Value) -> Result<Value> {
-        let (state, mut accounts) = self.inventory.active_snapshot().await;
+        let (state, accounts) = self.inventory.active_snapshot().await;
         let mut db = self.store.read().await?;
+        self.overview_with_db(&mut db, actor, &state, accounts)
+            .await
+    }
+    async fn overview_with_db(
+        &self,
+        db: &mut Db,
+        actor: &Value,
+        state: &Value,
+        mut accounts: Vec<Value>,
+    ) -> Result<Value> {
         let mut vendor_cache = BTreeMap::<i64, Value>::new();
-        let (last, mut sync_error) = self.sync_health(&mut db).await?;
+        let (last, mut sync_error) = self.sync_health(db).await?;
         if (last.is_null()
             || time::parse(&time::now())? - time::parse(last.as_str().unwrap_or(""))?
                 > time::Duration::minutes(3))
@@ -72,10 +101,10 @@ impl Service {
         {
             sync_error = json!("消费记录同步已中断，请稍后重试");
         }
-        let names = Self::names(&mut db).await?;
-        let (coverage_from, coverage_gaps) = Self::coverage_meta(&mut db).await?;
+        let names = Self::names(db).await?;
+        let (coverage_from, coverage_gaps) = Self::coverage_meta(db).await?;
         let profiles = all(
-            &mut db,
+            db,
             "SELECT account_id,kind,vendor_id,version AS profile_version FROM profiles",
             &[],
         )
@@ -86,7 +115,7 @@ impl Service {
         let is_admin = text(actor, "role") == "admin";
         let mut latest_cycles = BTreeMap::<i64, Value>::new();
         for c in all(
-            &mut db,
+            db,
             "SELECT * FROM cycles WHERE status='open' ORDER BY start DESC,id DESC",
             &[],
         )
@@ -94,6 +123,16 @@ impl Service {
         {
             latest_cycles.entry(int(&c, "account_id")).or_insert(c);
         }
+        let open_vendor_periods = all(
+            db,
+            "SELECT * FROM vendor_periods WHERE status='open' ORDER BY id",
+            &[],
+        )
+        .await?;
+        let open_vp_map: BTreeMap<i64, &Value> = open_vendor_periods
+            .iter()
+            .map(|p| (int(p, "id"), p))
+            .collect();
         let active_set: std::collections::BTreeSet<i64> =
             accounts.iter().map(|a| int(a, "id")).collect();
         let deleted_open_ids: Vec<i64> = latest_cycles
@@ -102,18 +141,33 @@ impl Service {
             .filter(|aid| !active_set.contains(aid))
             .collect();
         if !deleted_open_ids.is_empty() {
-            let snapshot_rows = self.inventory.state.read().await.rows.clone();
-            let db_deleted = all(
-                &mut db,
-                "SELECT * FROM accounts WHERE id IN (SELECT value FROM json_each(?)) AND root_id=id ORDER BY id",
-                &[Value::String(dumps(&deleted_open_ids))],
-            )
-            .await?
-            .into_iter()
-            .map(|a| (int(&a, "id"), a))
-            .collect::<BTreeMap<_, _>>();
+            let snapshot_hits: BTreeMap<i64, Value> = {
+                let guard = self.inventory.state.read().await;
+                deleted_open_ids
+                    .iter()
+                    .filter_map(|aid| guard.rows.get(aid).map(|a| (*aid, a.clone())))
+                    .collect()
+            };
+            let db_missing: Vec<i64> = deleted_open_ids
+                .iter()
+                .copied()
+                .filter(|aid| !snapshot_hits.contains_key(aid))
+                .collect();
+            let db_deleted = if db_missing.is_empty() {
+                BTreeMap::new()
+            } else {
+                all(
+                    db,
+                    "SELECT * FROM accounts WHERE id IN (SELECT value FROM json_each(?)) AND root_id=id ORDER BY id",
+                    &[Value::String(dumps(&db_missing))],
+                )
+                .await?
+                .into_iter()
+                .map(|a| (int(&a, "id"), a))
+                .collect::<BTreeMap<_, _>>()
+            };
             for aid in deleted_open_ids {
-                if let Some(a) = snapshot_rows.get(&aid).or_else(|| db_deleted.get(&aid)) {
+                if let Some(a) = snapshot_hits.get(&aid).or_else(|| db_deleted.get(&aid)) {
                     let mut row = a.clone();
                     row["deleted"] = json!(true);
                     accounts.push(row);
@@ -122,6 +176,7 @@ impl Service {
             accounts.sort_by_key(|a| int(a, "id"));
         }
         let mut rows = Vec::with_capacity(accounts.len());
+        let mut row_cycle_ids = HashSet::with_capacity(accounts.len());
         let missing_ids: Vec<i64> = accounts
             .iter()
             .map(|a| int(a, "id"))
@@ -132,7 +187,7 @@ impl Service {
             .collect();
         if !missing_ids.is_empty() {
             for c in all(
-                &mut db,
+                db,
                 "SELECT c.* FROM json_each(?) j JOIN cycles c ON c.id=(SELECT id FROM cycles WHERE account_id=j.value AND status!='cancelled' ORDER BY start DESC,id DESC LIMIT 1)",
                 &[Value::String(dumps(&missing_ids))],
             )
@@ -141,6 +196,26 @@ impl Service {
                 latest_cycles.entry(int(&c, "account_id")).or_insert(c);
             }
         }
+        let open_independent_roots: Vec<i64> = latest_cycles
+            .values()
+            .filter(|c| c["status"] == "open" && c["vendor_period_id"].is_null())
+            .map(|c| int(c, "account_id"))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let root_versions: BTreeMap<i64, i64> = if open_independent_roots.is_empty() {
+            BTreeMap::new()
+        } else {
+            all(
+                db,
+                "SELECT root_id,version FROM rust_root_versions WHERE root_id IN (SELECT value FROM json_each(?))",
+                &[Value::String(dumps(&open_independent_roots))],
+            )
+            .await?
+            .into_iter()
+            .map(|r| (int(&r, "root_id"), int(&r, "version")))
+            .collect()
+        };
         let settled_ids: Vec<i64> = latest_cycles
             .values()
             .filter(|c| c["status"] == "settled" && !c["settlement_id"].is_null())
@@ -150,7 +225,7 @@ impl Service {
             BTreeMap::new()
         } else {
             all(
-                &mut db,
+                db,
                 "SELECT id,drift,snapshot FROM settlements WHERE id IN (SELECT value FROM json_each(?))",
                 &[Value::String(dumps(&settled_ids))],
             )
@@ -168,6 +243,9 @@ impl Service {
                 continue;
             }
             let c = latest_cycles.remove(&aid);
+            if let Some(cycle) = &c {
+                row_cycle_ids.insert(int(cycle, "id"));
+            }
             let mut row = json!({"id":a["id"],"name":a["name"],"platform":a["platform"],"kind":p["kind"].as_str().unwrap_or("unconfigured"),"deleted":flag(&a,"deleted"),"profile_version":p["profile_version"],"cycle":c});
             if !p["vendor_id"].is_null() {
                 row["vendor_id"] = p["vendor_id"].clone();
@@ -182,45 +260,63 @@ impl Service {
                         .ok_or_else(|| Error::new(404, "记录不存在"))?;
                     row["drift"] = json!(flag(s, "drift"));
                     serde_json::from_str(text(s, "snapshot"))?
-                } else {
-                    let end = c["bill_end"].as_str().or(c["end"].as_str()).unwrap_or(&now);
+                } else if let Some(pid) = c["vendor_period_id"].as_i64() {
+                    let vp_end = open_vp_map
+                        .get(&pid)
+                        .and_then(|vp| vp["bill_end"].as_str().or(vp["end"].as_str()));
+                    let fixed_end = vp_end.is_some();
+                    let end = vp_end.unwrap_or(&now);
                     row["data_error"] = if !sync_error.is_null() {
                         sync_error.clone()
-                    } else if c["cost_source"] != "upstream_bill" && c["vendor_period_id"].is_null()
-                    {
-                        json!(Self::coverage_error_from(
-                            &coverage_from,
-                            &coverage_gaps,
-                            &c,
-                            end
-                        ))
                     } else {
                         Value::Null
                     };
-                    if let Some(pid) = c["vendor_period_id"].as_i64() {
-                        if let std::collections::btree_map::Entry::Vacant(entry) =
-                            vendor_cache.entry(pid)
-                        {
-                            entry.insert(
-                                self.vendor_calculation_with_names(
-                                    &mut db,
-                                    pid,
-                                    end,
-                                    false,
-                                    names.clone(),
-                                )
-                                .await?,
-                            );
-                        }
-                        array(&vendor_cache[&pid]["calculations"])
-                            .iter()
-                            .find(|v| v["cycle"]["id"] == c["id"])
-                            .cloned()
-                            .ok_or_else(Error::unavailable)?
-                    } else {
-                        self.overview_calculation_with_names(&mut db, &c, end, &names)
-                            .await?
+                    if let Some(vp) = open_vp_map.get(&pid) {
+                        row["cycle"]["bill_end"] = vp["bill_end"].clone();
                     }
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        vendor_cache.entry(pid)
+                    {
+                        entry.insert(
+                            self.overview_vendor_calculation(
+                                db,
+                                pid,
+                                end,
+                                fixed_end,
+                                &coverage_from,
+                                &coverage_gaps,
+                                names.clone(),
+                            )
+                            .await?,
+                        );
+                    }
+                    array(&vendor_cache[&pid]["calculations"])
+                        .iter()
+                        .find(|v| v["cycle"]["id"] == c["id"])
+                        .cloned()
+                        .ok_or_else(Error::unavailable)?
+                } else {
+                    let explicit_end = c["bill_end"].as_str().or(c["end"].as_str());
+                    let fixed_end = explicit_end.is_some();
+                    let end = explicit_end.unwrap_or(&now);
+                    let actual_gap =
+                        Self::coverage_error_from(&coverage_from, &coverage_gaps, &c, end);
+                    let has_gap = actual_gap.is_some();
+                    let row_gap = if c["cost_source"] != "upstream_bill" {
+                        actual_gap
+                    } else {
+                        None
+                    };
+                    row["data_error"] = if !sync_error.is_null() {
+                        sync_error.clone()
+                    } else {
+                        json!(row_gap)
+                    };
+                    let root_ver = root_versions.get(&aid).copied().unwrap_or(0);
+                    self.overview_calculation_with_names(
+                        db, &c, end, fixed_end, root_ver, has_gap, &names,
+                    )
+                    .await?
                 };
                 row = merge(row, start_meta(&c));
                 if !calc["vendor_period"].is_null() {
@@ -252,7 +348,7 @@ impl Service {
             }
             rows.push(row);
         }
-        let balances = Self::balances_with_names(&mut db, actor, "mine", &names).await?;
+        let balances = Self::balances_with_names(db, actor, "mine", &names).await?;
         let mut estimated: i64 = rows
             .iter()
             .filter(|r| {
@@ -264,19 +360,23 @@ impl Service {
             .sum();
         let mut vendor_totals = Vec::new();
         let mut vendor_pending = false;
-        for p in all(
-            &mut db,
-            "SELECT * FROM vendor_periods WHERE status='open' ORDER BY id",
-            &[],
-        )
-        .await?
-        {
-            let pid = int(&p, "id");
+        for p in &open_vendor_periods {
+            let pid = int(p, "id");
             if let std::collections::btree_map::Entry::Vacant(entry) = vendor_cache.entry(pid) {
-                let end = p["bill_end"].as_str().or(p["end"].as_str()).unwrap_or(&now);
+                let vp_end = p["bill_end"].as_str().or(p["end"].as_str());
+                let fixed_end = vp_end.is_some();
+                let end = vp_end.unwrap_or(&now);
                 entry.insert(
-                    self.vendor_calculation_with_names(&mut db, pid, end, false, names.clone())
-                        .await?,
+                    self.overview_vendor_calculation(
+                        db,
+                        pid,
+                        end,
+                        fixed_end,
+                        &coverage_from,
+                        &coverage_gaps,
+                        names.clone(),
+                    )
+                    .await?,
                 );
             }
             let mut members = Vec::new();
@@ -287,7 +387,7 @@ impl Service {
                     .iter()
                     .find(|a| a["user_id"] == actor["id"]);
                 let amount = own.map_or(0, |a| int(a, "amount_fen"));
-                if !rows.iter().any(|r| r["cycle"]["id"] == calc["cycle"]["id"])
+                if !row_cycle_ids.contains(&int(&calc["cycle"], "id"))
                     && own.is_some_and(|a| !flag(a, "self_covered"))
                 {
                     estimated += amount;
@@ -296,7 +396,7 @@ impl Service {
             }
             vendor_totals.push(json!({"id":pid,"members":members}));
         }
-        for expense in all(&mut db, "SELECT * FROM expenses WHERE status='open'", &[]).await? {
+        for expense in all(db, "SELECT * FROM expenses WHERE status='open'", &[]).await? {
             let calc = Self::expense_calculation_with_names(&expense, &names)?;
             estimated += array(&calc["allocations"])
                 .iter()
@@ -488,15 +588,16 @@ impl Service {
     }
     pub async fn history(&self, actor: &Value) -> Result<Value> {
         admin(actor)?;
-        let state = self.inventory.refresh(false).await;
+        let (state, _) = self.inventory.snapshot_for_read().await;
         let mut db = self.store.read().await?;
         let names = Self::names(&mut db).await?;
+        let (coverage_from, coverage_gaps) = Self::coverage_meta(&mut db).await?;
         let mut cycles = Vec::new();
         let mut vendor_cache = BTreeMap::new();
         let now = time::now();
         for mut c in all(
             &mut db,
-            "SELECT c.*,a.deleted AS account_deleted,s.drift,vp.version AS vendor_period_version,vp.name AS vendor_period_name \
+            "SELECT c.*,a.deleted AS account_deleted,s.drift,vp.version AS vendor_period_version,vp.name AS vendor_period_name,vp.bill_end AS vendor_period_bill_end,vp.end AS vendor_period_end \
              FROM cycles c \
              JOIN accounts a ON a.id=c.account_id \
              LEFT JOIN settlements s ON s.id=c.settlement_id \
@@ -506,14 +607,33 @@ impl Service {
         )
         .await?
         {
+            let vp_bill_end = c
+                .as_object_mut()
+                .and_then(|o| o.remove("vendor_period_bill_end"))
+                .unwrap_or(Value::Null);
+            let vp_end_val = c
+                .as_object_mut()
+                .and_then(|o| o.remove("vendor_period_end"))
+                .unwrap_or(Value::Null);
             if c["status"] == "open"
                 && let Some(pid) = c["vendor_period_id"].as_i64()
             {
+                c["bill_end"] = vp_bill_end.clone();
+                let vp_end = vp_bill_end.as_str().or(vp_end_val.as_str());
+                let fixed_end = vp_end.is_some();
+                let end = vp_end.unwrap_or(&now);
                 if let std::collections::btree_map::Entry::Vacant(entry) = vendor_cache.entry(pid) {
-                    let end = c["bill_end"].as_str().or(c["end"].as_str()).unwrap_or(&now);
                     entry.insert(
-                        self.vendor_calculation_with_names(&mut db, pid, end, false, names.clone())
-                            .await?,
+                        self.overview_vendor_calculation(
+                            &mut db,
+                            pid,
+                            end,
+                            fixed_end,
+                            &coverage_from,
+                            &coverage_gaps,
+                            names.clone(),
+                        )
+                        .await?,
                     );
                 }
                 let calc = array(&vendor_cache[&pid]["calculations"])
@@ -524,8 +644,21 @@ impl Service {
                 c["allocation_pending"] = calc["allocation_pending"].clone();
             }
             c["creditor_name"] = json!(Self::name_from(&names, int(&c, "creditor_id")));
-            self.present_cycle(&mut c).await;
             cycles.push(c);
+        }
+        drop(db);
+        {
+            let inv = self.inventory.state.read().await;
+            for c in &mut cycles {
+                if c["status"] == "open"
+                    && let Some(account) = inv.rows.get(&int(c, "account_id"))
+                {
+                    c["name"] = account["name"].clone();
+                    if c.get("account_deleted").is_some() || flag(account, "deleted") {
+                        c["account_deleted"] = json!(i64::from(flag(account, "deleted")));
+                    }
+                }
+            }
         }
         Ok(json!({"cycles":cycles,"account_revision":state["revision"]}))
     }
@@ -545,7 +678,24 @@ impl Service {
         } else {
             self.fresh(&mut db).await?;
             let now = time::now();
-            let end = c["bill_end"].as_str().or(c["end"].as_str()).unwrap_or(&now);
+            let authoritative_end = if let Some(pid) = c["vendor_period_id"].as_i64() {
+                let vp = one(
+                    &mut db,
+                    "SELECT bill_end,end FROM vendor_periods WHERE id=?",
+                    &[json!(pid)],
+                )
+                .await?;
+                vp["bill_end"]
+                    .as_str()
+                    .or(vp["end"].as_str())
+                    .map(str::to_owned)
+            } else {
+                c["bill_end"]
+                    .as_str()
+                    .or(c["end"].as_str())
+                    .map(str::to_owned)
+            };
+            let end = authoritative_end.as_deref().unwrap_or(&now);
             let gap = Self::coverage_error(&mut db, &c, end).await?;
             Self::check_coverage_gap(&c, gap.as_deref())?;
             let mut r = self.preview_calculation(&mut db, &c, end).await?;

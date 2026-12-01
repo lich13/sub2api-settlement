@@ -57,7 +57,7 @@ export function Modal({
           e.nativeEvent.isComposing ||
           e.nativeEvent.keyCode === 229
         ) {
-          if (e.key === "Escape" || e.nativeEvent.keyCode === 229) {
+          if (e.key === "Escape") {
             imeEscape.current = true;
             e.preventDefault();
             e.stopPropagation();

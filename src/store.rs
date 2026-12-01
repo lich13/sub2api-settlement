@@ -42,6 +42,7 @@ impl Store {
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Full)
+            .pragma("cache_size", "-4096")
             .pragma("journal_size_limit", "16777216");
         let writes = SqlitePoolOptions::new()
             .max_connections(1)
@@ -59,23 +60,33 @@ impl Store {
                 return Err(e);
             }
         }
+        let _ = sqlx::query("PRAGMA optimize").execute(&mut *conn).await;
         drop(conn);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         }
+        let read_options = base
+            .create_if_missing(false)
+            .read_only(true)
+            .pragma("cache_size", "-2048");
         let reads = SqlitePoolOptions::new()
             .max_connections(4)
             .idle_timeout(Duration::from_secs(60))
             .acquire_timeout(Duration::from_secs(15))
-            .connect_with(base.create_if_missing(false).read_only(true))
+            .connect_with(read_options)
             .await?;
         Ok(Self {
             reads,
             writes,
             path: path.to_owned(),
         })
+    }
+    pub async fn optimize(&self) -> Result<()> {
+        let mut conn = self.writes.acquire().await?;
+        sqlx::query("PRAGMA optimize").execute(&mut *conn).await?;
+        Ok(())
     }
     pub async fn write(&self) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
         Ok(self.writes.begin_with("BEGIN IMMEDIATE").await?)
@@ -139,7 +150,7 @@ fn query<'a>(
                     q.bind(number)
                 }
             }
-            Value::String(s) => q.bind(s.to_owned()),
+            Value::String(s) => q.bind(s.as_str()),
             _ => q.bind(dumps(arg)),
         };
     }

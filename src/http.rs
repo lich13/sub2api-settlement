@@ -9,6 +9,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{Request, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
@@ -18,9 +19,40 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::Rng;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Duration,
+};
 use subtle::ConstantTimeEq;
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::{Mutex, Notify, Semaphore, watch};
+
+type AuthResult = std::result::Result<Value, (u16, String)>;
+type AuthInflightMap = HashMap<[u8; 32], watch::Receiver<Option<AuthResult>>>;
+
+struct InflightGuard {
+    map: Arc<std::sync::Mutex<AuthInflightMap>>,
+    key: [u8; 32],
+    active: bool,
+}
+impl InflightGuard {
+    fn remove_now(&mut self) {
+        if self.active {
+            self.active = false;
+            self.map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.key);
+        }
+    }
+}
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.remove_now();
+    }
+}
+
 #[derive(Clone)]
 pub struct App {
     pub config: Config,
@@ -31,7 +63,8 @@ pub struct App {
     pub metrics: Arc<crate::metrics::Metrics>,
     pub reminders: Arc<crate::reminders::Reminders>,
     _ledger_lock: Option<Arc<crate::keys::LedgerLock>>,
-    index_html: Option<Arc<Vec<u8>>>,
+    index_html: Option<Bytes>,
+    auth_inflight: Arc<std::sync::Mutex<AuthInflightMap>>,
     pub deletion_lock: Arc<Mutex<()>>,
     pub deletion_wake: Arc<Notify>,
     pub requests: Arc<Semaphore>,
@@ -59,7 +92,7 @@ impl App {
             .map_err(|_| Error::unavailable())?;
         let index_html = std::fs::read(config.assets.join("index.html"))
             .ok()
-            .map(Arc::new);
+            .map(Bytes::from);
         Ok(Self {
             config,
             service,
@@ -70,6 +103,7 @@ impl App {
             reminders: Arc::new(reminders),
             _ledger_lock: ledger_lock,
             index_html,
+            auth_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             deletion_lock: Arc::new(Mutex::new(())),
             deletion_wake: Arc::new(Notify::new()),
             requests: Arc::new(Semaphore::new(64)),
@@ -79,10 +113,55 @@ impl App {
         String::from_utf8(self.cipher.decrypt(encrypted)?)
             .map_err(|_| Error::new(401, "登录已失效"))
     }
+    /// Real-time upstream validation with strict in-flight single-flight deduplication
+    /// (0ms TTL: entries are removed before publishing results, never cached after completion).
     pub async fn validate(&self, token: &str) -> Result<Value> {
         if token.is_empty() || token.len() > 16384 {
             return Err(Error::new(401, "请从 Sub2API 重新进入结算中心"));
         }
+        let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        loop {
+            let role = {
+                let mut map = self.auth_inflight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rx) = map.get(&key) {
+                    Err(rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    map.insert(key, rx);
+                    Ok(tx)
+                }
+            };
+            match role {
+                Ok(tx) => {
+                    let mut guard = InflightGuard {
+                        map: self.auth_inflight.clone(),
+                        key,
+                        active: true,
+                    };
+                    let res = self.validate_upstream(token).await;
+                    let shared: AuthResult = match &res {
+                        Ok(val) => Ok(val.clone()),
+                        Err(err) => Err((err.status, err.message.clone())),
+                    };
+                    guard.remove_now();
+                    let _ = tx.send(Some(shared));
+                    return res;
+                }
+                Err(mut rx) => {
+                    if let Some(shared) = rx.borrow().clone() {
+                        return shared.map_err(|(s, m)| Error::new(s, m));
+                    }
+                    if rx.changed().await.is_ok()
+                        && let Some(shared) = rx.borrow().clone()
+                    {
+                        return shared.map_err(|(s, m)| Error::new(s, m));
+                    }
+                    // Leader task was cancelled before finishing; retry cleanly.
+                }
+            }
+        }
+    }
+    async fn validate_upstream(&self, token: &str) -> Result<Value> {
         let started = std::time::Instant::now();
         let response = self
             .client
@@ -123,6 +202,9 @@ impl App {
     }
     async fn authenticate(&self, headers: &HeaderMap, write: bool) -> Result<(Value, String)> {
         let raw = cookie(headers);
+        if raw.is_empty() {
+            return Err(Error::new(401, "请从 Sub2API 进入结算中心"));
+        }
         let sid = hash(raw.as_bytes());
         let mut db = self.service.store.conn().await?;
         let session = store::optional(&mut db, "SELECT * FROM sessions WHERE id=?", &[json!(sid)])
@@ -163,7 +245,8 @@ impl App {
         if params.get("user_id").and_then(|s| s.parse::<i64>().ok()) != Some(int(&actor, "id")) {
             return Err(Error::new(403, "登录用户不匹配"));
         }
-        let mut expires = time::epoch() + 8.0 * 3600.0;
+        let now = time::epoch();
+        let mut expires = now + 8.0 * 3600.0;
         // validate() has already verified this token through Sub2API. Decoding
         // the payload here does not authenticate it: exp can only shorten the
         // local eight-hour session, never extend it or bypass upstream checks.
@@ -177,6 +260,9 @@ impl App {
                 .filter(|exp| exp.is_finite() && *exp >= 0.0)
         {
             expires = expires.min(exp);
+        }
+        if expires <= now {
+            return Err(Error::new(401, "登录已失效，请从 Sub2API 重新进入"));
         }
         let mut db = self.service.store.write().await?;
         store::exec(
@@ -241,6 +327,18 @@ impl App {
         Ok(response)
     }
     pub fn router(&self) -> Router {
+        use tower_http::compression::{
+            CompressionLayer,
+            predicate::{NotForContentType, Predicate, SizeAbove},
+        };
+        let compression = CompressionLayer::new()
+            .gzip(true)
+            .quality(tower_http::CompressionLevel::Fastest)
+            .compress_when(
+                SizeAbove::new(512)
+                    .and(NotForContentType::IMAGES)
+                    .and(NotForContentType::const_new("text/event-stream")),
+            );
         Router::new()
             .route("/metrics", get(crate::metrics::endpoint))
             .route("/settlement/healthz", get(health))
@@ -249,8 +347,11 @@ impl App {
             .route("/settlement/", get(index))
             .nest_service(
                 "/settlement/assets",
-                tower_http::services::ServeDir::new(self.config.assets.join("assets")),
+                tower_http::services::ServeDir::new(self.config.assets.join("assets"))
+                    .precompressed_br()
+                    .precompressed_gzip(),
             )
+            .layer(compression)
             .layer(middleware::from_fn(security))
             .with_state(self.clone())
     }
@@ -267,6 +368,7 @@ impl App {
         let s = &self.service;
         let scope = query.get("scope").map(String::as_str).unwrap_or("mine");
         let query_fields: &[(&str, &[&str])] = match route {
+            Route::Vendors if method == "GET" => &[("view", &["summary"])],
             Route::NettingPayments if method == "GET" => &[("scope", &["mine", "all"])],
             Route::NettingBalances => &[("scope", &["mine", "receivable", "all"])],
             Route::Orders => &[
@@ -282,13 +384,20 @@ impl App {
                     actor.clone(),
                     json!({"version": crate::VERSION}),
                 )),
-                Route::Vendors => s.vendors(actor).await,
-                Route::Audit => s.audit_log(actor, query, false).await,
+                Route::Bootstrap => s.bootstrap(actor).await,
+                Route::Vendors => {
+                    if query.get("view").map(String::as_str) == Some("summary") {
+                        s.vendors_summary(actor).await
+                    } else {
+                        s.vendors(actor).await
+                    }
+                }
+                Route::Audit => s.audit_log(actor, query).await,
                 Route::OperationsStatus => s.operation_status(actor).await,
                 Route::Overview => s.overview(actor).await,
                 Route::Catalog => s.catalog(actor).await,
                 Route::AccountsState => s.account_state(actor).await,
-                Route::AccountDeletions => self.deletion_list(actor, None).await,
+                Route::AccountDeletions => self.deletion_list(actor).await,
                 Route::StartCandidate(cid) => {
                     s.start_candidate(
                         actor,
@@ -356,17 +465,7 @@ impl App {
             Route::DeletionCancel(jid) => ("delete-cancel", Some(path_id(jid)?)),
             _ => return Err(Error::new(404, "Not Found")),
         };
-        if [
-            "settle",
-            "void",
-            "bill-confirm",
-            "start-confirm",
-            "delete-retry",
-            "delete-cancel",
-        ]
-        .contains(&kind)
-            || kind.contains("vendor")
-        {
+        if route.requires_admin_write() {
             admin(actor)?;
         }
         let raw_dates = (body.get("start").is_some_and(Value::is_string)
@@ -463,8 +562,10 @@ fn header<'a>(h: &'a HeaderMap, k: &str) -> &'a str {
     h.get(k).and_then(|v| v.to_str().ok()).unwrap_or("")
 }
 fn cookie(h: &HeaderMap) -> &str {
-    header(h, "Cookie")
-        .split(';')
+    h.get_all("Cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(';'))
         .find_map(|s| s.trim().strip_prefix("settlement_session="))
         .unwrap_or("")
 }
@@ -498,11 +599,7 @@ async fn sso(State(app): State<App>, request: Request) -> Result<Response> {
 }
 async fn index(State(app): State<App>) -> Result<Response> {
     if let Some(html) = &app.index_html {
-        return Ok((
-            [("Content-Type", "text/html; charset=utf-8")],
-            (**html).clone(),
-        )
-            .into_response());
+        return Ok(([("Content-Type", "text/html; charset=utf-8")], html.clone()).into_response());
     }
     let html = tokio::fs::read(app.config.assets.join("index.html"))
         .await
@@ -518,6 +615,7 @@ async fn health(State(app): State<App>) -> Result<Response> {
 #[derive(Clone, Copy)]
 enum Route<'a> {
     Me,
+    Bootstrap,
     Overview,
     Catalog,
     History,
@@ -578,6 +676,7 @@ impl<'a> Route<'a> {
         }
         Some(match &parts[..len] {
             ["me"] => Self::Me,
+            ["bootstrap"] => Self::Bootstrap,
             ["overview"] => Self::Overview,
             ["catalog"] => Self::Catalog,
             ["history"] => Self::History,
@@ -641,6 +740,7 @@ impl<'a> Route<'a> {
     fn methods(self) -> (&'static [&'static str], &'static str) {
         match self {
             Self::Me
+            | Self::Bootstrap
             | Self::Overview
             | Self::Catalog
             | Self::History
@@ -685,6 +785,25 @@ impl<'a> Route<'a> {
             | Self::DeletionCancel(_) => (&["POST"], "POST"),
         }
     }
+    fn requires_admin_write(self) -> bool {
+        matches!(
+            self,
+            Self::Settlements
+                | Self::SettlementVoid(_)
+                | Self::CycleBillConfirm(_)
+                | Self::CycleStartConfirm(_)
+                | Self::DeletionRetry(_)
+                | Self::DeletionCancel(_)
+                | Self::Vendors
+                | Self::VendorMembers(_)
+                | Self::VendorRenew(_)
+                | Self::VendorArchive(_)
+                | Self::VendorPeriod(_)
+                | Self::VendorStartConfirm(_)
+                | Self::VendorBillConfirm(_)
+                | Self::VendorPeriodVoid(_)
+        )
+    }
 }
 async fn api(State(app): State<App>, request: Request) -> Result<Response> {
     let _permit = tokio::time::timeout(Duration::from_secs(5), app.requests.acquire())
@@ -699,6 +818,14 @@ async fn api(State(app): State<App>, request: Request) -> Result<Response> {
     let Some(route) = Route::parse(path) else {
         return Err(Error::new(404, "Not Found"));
     };
+    let (methods, allow) = route.methods();
+    if !methods.contains(&method) {
+        let mut response = Error::new(405, "Method Not Allowed").into_response();
+        response
+            .headers_mut()
+            .insert("Allow", HeaderValue::from_static(allow));
+        return Ok(response);
+    }
     if path.ends_with('/') {
         let target = format!(
             "{}{}",
@@ -710,14 +837,6 @@ async fn api(State(app): State<App>, request: Request) -> Result<Response> {
                 .unwrap_or_default()
         );
         return Ok(Redirect::temporary(&target).into_response());
-    }
-    let (methods, allow) = route.methods();
-    if !methods.contains(&method) {
-        let mut response = Error::new(405, "Method Not Allowed").into_response();
-        response
-            .headers_mut()
-            .insert("Allow", HeaderValue::from_static(allow));
-        return Ok(response);
     }
     let query = parse_query(parts.uri.query())?;
     let headers = &parts.headers;
@@ -774,13 +893,21 @@ async fn api(State(app): State<App>, request: Request) -> Result<Response> {
         )
             .into_response());
     }
-    let bytes = axum::body::to_bytes(raw_body, 20 * 1024 * 1024)
-        .await
-        .map_err(|_| Error::new(413, "请求内容过大"))?;
-    let body = if bytes.is_empty() {
+    let body = if method == "GET" {
         json!({})
     } else {
-        serde_json::from_slice(&bytes).map_err(|_| Error::invalid("请求 JSON 无效"))?
+        let limit = match route {
+            Route::CycleBillPreviews(_) | Route::VendorBillPreviews(_) => 20 * 1024 * 1024,
+            _ => 1024 * 1024,
+        };
+        let bytes = axum::body::to_bytes(raw_body, limit)
+            .await
+            .map_err(|_| Error::new(413, "请求内容过大"))?;
+        if bytes.is_empty() {
+            json!({})
+        } else {
+            serde_json::from_slice(&bytes).map_err(|_| Error::invalid("请求 JSON 无效"))?
+        }
     };
     let result = app
         .dispatch(method, route, &query, headers, body, (&actor, &sid))

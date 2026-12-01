@@ -4,6 +4,10 @@
 data
 **/node_modules
 frontend/dist
+frontend/e2e
+frontend/playwright-report
+frontend/test-results
+frontend/src/**/*.test.*
 **/*.sqlite*
 **/*.db
 **/session.key

@@ -153,17 +153,22 @@ describe("SettleForm preview integration", () => {
       return response({});
     });
     vi.stubGlobal("fetch", fetcher);
-    const props = formProps({ renewByDefault: true });
+    const props = formProps();
 
     await render(<SettleForm {...props} />);
     await advance(0);
 
     expect(previewCalls).toBe(1);
+    const renewalToggle = checkbox("结算后续期");
+    expect(renewalToggle.checked).toBe(false);
+    await act(async () => {
+      renewalToggle.click();
+      await Promise.resolve();
+    });
     const renewalCost = Array.from(dom.host!.querySelectorAll<HTMLInputElement>("input"))
       .find(input => input.closest("label")?.textContent?.includes("新周期成本（元）"));
     expect(renewalCost?.value).toBe("71.00");
-    expect(Array.from(dom.host!.querySelectorAll<HTMLInputElement>("input[type=checkbox]"))
-      .some(input => input.checked && input.closest("label")?.textContent?.includes("结算后续期"))).toBe(true);
+    expect(renewalToggle.checked).toBe(true);
 
     setInputValue(renewalCost!, "66.60");
     expect(renewalCost!.value).toBe("66.60");
@@ -200,7 +205,6 @@ describe("SettleForm preview integration", () => {
       ids: initialMembers.map(member => member.id),
       cycles: initialMembers,
       vendorPeriods: [initialPeriod],
-      renewByDefault: true,
     });
 
     await render(<SettleForm {...props} />);
@@ -210,7 +214,13 @@ describe("SettleForm preview integration", () => {
     const groupRenewalLabels = Array.from(dom.host!.querySelectorAll("label"))
       .filter(label => label.textContent?.trim() === "结算后整组续费");
     expect(groupRenewalLabels).toHaveLength(1);
-    expect((groupRenewalLabels[0].querySelector("input") as HTMLInputElement).checked).toBe(true);
+    const groupRenewalInput = groupRenewalLabels[0].querySelector("input") as HTMLInputElement;
+    expect(groupRenewalInput.checked).toBe(false);
+    await act(async () => {
+      groupRenewalInput.click();
+      await Promise.resolve();
+    });
+    expect(groupRenewalInput.checked).toBe(true);
     expect(Array.from(dom.host!.querySelectorAll("label"))
       .filter(label => label.textContent?.trim() === "结算后续期")).toHaveLength(0);
     expect(inputForLabel("下期组成本（元）").value).toBe("123.45");
@@ -282,10 +292,15 @@ describe("SettleForm preview integration", () => {
       ids: members.map(member => member.id),
       cycles: members,
       vendorPeriods: [period],
-      renewByDefault: true,
     })} />);
     await advance(0);
-    expect(checkbox("结算后整组续费").checked).toBe(true);
+    const groupRenewal = checkbox("结算后整组续费");
+    expect(groupRenewal.checked).toBe(false);
+    await act(async () => {
+      groupRenewal.click();
+      await Promise.resolve();
+    });
+    expect(groupRenewal.checked).toBe(true);
 
     await click(button("确认结算"));
     expect(fetcher.mock.calls.some(([input]) => String(input).endsWith("/settlements"))).toBe(false);
@@ -327,10 +342,14 @@ describe("SettleForm preview integration", () => {
       return response({});
     });
     vi.stubGlobal("fetch", fetcher);
-    const initialProps = formProps({ cycles: [cycleValue], renewByDefault: true });
+    const initialProps = formProps({ cycles: [cycleValue] });
 
     await render(<SettleForm {...initialProps} />);
     await advance(0);
+    await act(async () => {
+      checkbox("结算后续期").click();
+      await Promise.resolve();
+    });
     const renewal = inputForLabel("新周期成本（元）");
     setInputValue(renewal, "66.60");
 
@@ -575,10 +594,15 @@ describe("SettleForm preview integration", () => {
     vi.stubGlobal("fetch", fetcher);
     const done = vi.fn();
 
-    await render(<SettleForm {...formProps({ done, renewByDefault: true })} />);
+    await render(<SettleForm {...formProps({ done })} />);
     await advance(0);
     const renewal = checkbox("结算后续期");
     const deletion = checkbox("出单后删除账号");
+    expect(renewal.checked).toBe(false);
+    await act(async () => {
+      renewal.click();
+      await Promise.resolve();
+    });
     expect(renewal.checked).toBe(true);
     expect(deletion.disabled).toBe(false);
 
@@ -661,7 +685,6 @@ describe("SettleForm preview integration", () => {
       ids: [201, 202],
       cycles: [m1, m2],
       vendorPeriods: [period],
-      renewByDefault: true,
       done,
     })} />);
     await advance(0);
@@ -676,6 +699,11 @@ describe("SettleForm preview integration", () => {
 
     const groupRenewal = checkbox("结算后整组续费");
     const groupDelete = checkbox("出单后删除整组账号");
+    expect(groupRenewal.checked).toBe(false);
+    await act(async () => {
+      groupRenewal.click();
+      await Promise.resolve();
+    });
     expect(groupRenewal.checked).toBe(true);
     expect(groupDelete.checked).toBe(false);
 
@@ -1088,10 +1116,14 @@ describe("SettleForm preview integration", () => {
     });
     vi.stubGlobal("fetch", fetcher);
 
-    const props = formProps({ ids: [7], cycles: [liveCycle], renewByDefault: true });
+    const props = formProps({ ids: [7], cycles: [liveCycle] });
     await render(<SettleForm {...props} />);
     await advance(0);
     expect(dom.host!.textContent).toContain("结算后续期");
+    await act(async () => {
+      checkbox("结算后续期").click();
+      await Promise.resolve();
+    });
     expect(inputForLabel("新周期成本（元）").value).toBe("50.00");
 
     // 5s live accountState marks the open cycle's account as deleted while the preview is still fresh.
@@ -1251,7 +1283,6 @@ describe("SettleForm preview integration", () => {
           cycles: [reopenedMember],
           vendorPeriods: [newerPeriod, olderPeriod],
           archivedVendorIds: new Set(),
-          renewByDefault: true,
         })}
       />,
     );
@@ -1265,5 +1296,48 @@ describe("SettleForm preview integration", () => {
       renewals: [],
       vendor_renewals: [],
     });
+  });
+
+  it("renders a compact total bar for batch settlements and preserves a historical creditor option on renewal", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-10-15T00:00:00.000Z"));
+    const c1 = cycle({ id: 70, account_id: 10, name: "Batch A", cost_fen: 3_000, creditor_id: 88, creditor_name: "Former Payer" });
+    const c2 = cycle({ id: 71, account_id: 11, name: "Batch B", cost_fen: 4_500, creditor_id: 1, creditor_name: "Creditor" });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input) => {
+        if (String(input).endsWith("/previews")) {
+          return response({
+            id: "batch-total-preview",
+            expires_at: new Date(Date.now() + 120_000).toISOString(),
+            cycles: [calculation(c1), calculation(c2)],
+            expenses: [],
+          });
+        }
+        return response({});
+      }),
+    );
+
+    await render(<SettleForm {...formProps({ ids: [70, 71], cycles: [c1, c2] })} />);
+    await advance(0);
+
+    const totalBar = dom.host!.querySelector(".settle-total-bar");
+    expect(totalBar).not.toBeNull();
+    expect(totalBar?.textContent).toContain("本次合计 · 2 项");
+    expect(totalBar?.textContent).toContain("¥75.00");
+
+    // Enable renewal on first cycle whose historical creditor (88) is not in catalog.users.
+    const renewalChecks = Array.from(
+      dom.host!.querySelectorAll<HTMLInputElement>("input[type=checkbox]"),
+    ).filter((input) => input.closest("label")?.textContent?.includes("结算后续期"));
+    await act(async () => {
+      renewalChecks[0].click();
+      await Promise.resolve();
+    });
+    const creditorSelect = Array.from(dom.host!.querySelectorAll("label"))
+      .find((label) => label.textContent?.includes("垫付人"))
+      ?.querySelector<HTMLSelectElement>("select")!;
+    expect(creditorSelect.value).toBe("88");
+    expect(Array.from(creditorSelect.options).some((opt) => opt.value === "88" && opt.textContent?.includes("Former Payer"))).toBe(true);
   });
 });
